@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.12.0](https://github.com/Einlanzerous/signet/compare/v1.11.0...v1.12.0) (2026-11-29)
+
+
+### Features
+
+* **delete:** signet delete erases a secret nothing still delivers (SGNT-39) ([#61](https://github.com/Einlanzerous/signet/issues/61)) ([e50958e](https://github.com/Einlanzerous/signet/commit/e50958eeebe412cacc7fd401c188565b2727d00d))
+* **target:** rm-key drops a key from a file or rendered target (SGNT-39) ([#60](https://github.com/Einlanzerous/signet/issues/60)) ([abe46cd](https://github.com/Einlanzerous/signet/commit/abe46cd9a8a82c2a1501b938dffa6dae14d498d3))
+
 ## [1.11.0](https://github.com/Einlanzerous/signet/compare/v1.10.0...v1.11.0) (2026-11-27)
 
 
