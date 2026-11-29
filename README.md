@@ -100,7 +100,9 @@ change.
   a narrowed `--allow-shrink` is accepted while every shrinking target drops
   exactly the named key, and refused (naming the extras) if one would also lose a
   key you did not name. An unfiltered `--allow-shrink` is refused for more than one
-  target.
+  target. A single shrinking target is waived whatever it drops; two renders that
+  each drop several keys have no single waiver (the refusal names the route: add
+  the unintended keys back, waive one key at a time).
   The HTTP API still cannot waive a shrink.
 
 **Being in the vault and being rendered are different states.** `set` stores a

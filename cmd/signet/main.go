@@ -3994,9 +3994,15 @@ func syncVerdict(pushed, failed, unrecorded int) (summary string, exitCode int) 
 	return summary, 0
 }
 
-// checkShrinkWaiver refuses an --allow-shrink that would disarm the guard for
-// more than the one target the operator means. See runSync for why the count
-// differs between a narrowed and an unfiltered run.
+// checkShrinkWaiver decides whether an --allow-shrink is specific enough.
+//
+// Unfiltered: refused for more than one rendered target. Narrowed with
+// --secret p/K: a single shrinking target is waived whatever it drops (every
+// shrink is somebody's rm-key, and rm-key of several keys prints the first), and
+// several shrinking targets are waived only when each drops exactly K, which is
+// the decommission shape; a target that would also lose a key not named is
+// refused, naming it. Two renders that each drop several keys therefore have no
+// single waiver — see the README.
 func checkShrinkWaiver(allowShrink bool, ref string, renderTargets []store.Target) error {
 	if !allowShrink {
 		return nil
@@ -4035,15 +4041,15 @@ func checkShrinkWaiver(allowShrink bool, ref string, renderTargets []store.Targe
 	return nil
 }
 
-// shrinkingTargets names the rendered targets whose next push would deliver
-// fewer keys than their last — the ones a shrink waiver actually disarms.
-// Decided exactly as PushRender decides it: a recorded previous key set, minus
-// the current one.
 type shrinkingTarget struct {
 	dest    string
 	dropped []string
 }
 
+// shrinkingTargets names the rendered targets whose next push would deliver
+// fewer keys than their last, with what each drops — the ones a shrink waiver
+// actually disarms. Decided exactly as PushRender decides it: a recorded
+// previous key set, minus the current one.
 func shrinkingTargets(targets []store.Target) ([]shrinkingTarget, error) {
 	var out []shrinkingTarget
 	for i := range targets {
