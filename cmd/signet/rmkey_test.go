@@ -568,9 +568,23 @@ func TestTheWaiverRmKeyPrintsIsNotRefusedBecauseAnotherRenderStillCarriesTheKey(
 		t.Fatalf("an unfiltered --allow-shrink with two targets was accepted: %v", err)
 	}
 
-	// Two targets that each drop keys are refused, naming both.
+	// The decommission shape: BETA retired from BOTH renders. The command rm-key
+	// prints selects both shrinking targets, and each drops exactly the named key,
+	// so it must work.
+	if err := runSet([]string{"--project", "csrv", "--name", "CHARLIE", "--generate"}); err != nil {
+		t.Fatal(err)
+	}
+	captureStdout(t, func() {
+		if err := runTargetAddKey([]string{"--project", "csrv", "--gh-secret", "SECOND_ENV_FILE", "--name", "CHARLIE"}); err != nil {
+			t.Fatal(err)
+		}
+	})
 	for _, tgt := range selected {
-		if err := st.UpdateTargetPush(tgt.ID, "in sync", "", &store.PushProvenance{Digest: "d", Keys: []string{"ALPHA", "BETA"}}, "2026-01-01T00:00:00Z"); err != nil {
+		pushed := []string{"ALPHA", "BETA"}
+		if cfg, _ := tgt.GHRenderConfig(); cfg.SecretName == "SECOND_ENV_FILE" {
+			pushed = append(pushed, "CHARLIE")
+		}
+		if err := st.UpdateTargetPush(tgt.ID, "in sync", "", &store.PushProvenance{Digest: "d", Keys: pushed}, "2026-01-01T00:00:00Z"); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -578,9 +592,21 @@ func TestTheWaiverRmKeyPrintsIsNotRefusedBecauseAnotherRenderStillCarriesTheKey(
 		t.Fatal(err)
 	}
 	selected, _ = renderTargetsToSync(st, "csrv/BETA", []store.Secret{*sec})
+	if len(selected) != 2 {
+		t.Fatalf("setup: %d selected", len(selected))
+	}
+	if err := checkShrinkWaiver(true, "csrv/BETA", selected); err != nil {
+		t.Fatalf("the printed waiver is refused when the key is dropped from both renders: %v", err)
+	}
+	// ...and refuses the case it exists for: a target that would also lose a key
+	// the operator did not name.
+	if _, err := rmKey(t, "--project", "csrv", "--gh-secret", "SECOND_ENV_FILE", "--name", "CHARLIE"); err != nil {
+		t.Fatal(err)
+	}
+	selected, _ = renderTargetsToSync(st, "csrv/BETA", []store.Secret{*sec})
 	err = checkShrinkWaiver(true, "csrv/BETA", selected)
-	if err == nil || !strings.Contains(err.Error(), "PROD_ENV_FILE") || !strings.Contains(err.Error(), "SECOND_ENV_FILE") {
-		t.Fatalf("a waiver covering two shrinking targets was accepted, or does not name them: %v", err)
+	if err == nil || !strings.Contains(err.Error(), "SECOND_ENV_FILE") || !strings.Contains(err.Error(), "CHARLIE") {
+		t.Fatalf("a waiver that would also drop an unnamed key was accepted, or does not say which: %v", err)
 	}
 }
 
@@ -623,5 +649,26 @@ func TestPendingShrinkNoteKeepsARefusalThatIsNotTheShrink(t *testing.T) {
 	})
 	if !strings.Contains(out, "no value for ALPHA") {
 		t.Fatalf("a non-shrink refusal was dropped:\n%s", out)
+	}
+}
+
+func TestPendingShrinkNoteDoesNotRepeatTheShrinkRefusal(t *testing.T) {
+	st := newCLIVault(t)
+	seedPushedRender(t, st)
+	if _, err := rmKey(t, "--project", "csrv", "--gh-secret", "PROD_ENV_FILE", "--name", "BETA"); err != nil {
+		t.Fatal(err)
+	}
+	tgt, _ := renderTargetOf(t, st, "csrv")
+	refusal := (&syncpkg.ShrinkError{Dropped: []string{"BETA"}}).Error()
+	if err := st.UpdateTargetPush(tgt.ID, store.TargetRefused, refusal, nil, "2026-01-02T00:00:00Z"); err != nil {
+		t.Fatal(err)
+	}
+	out := captureStdout(t, func() {
+		if err := runTargetList([]string{"--project", "csrv"}); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if strings.Contains(out, "was declined") {
+		t.Fatalf("the shrink is stated twice:\n%s", out)
 	}
 }

@@ -196,3 +196,12 @@ func TestCheckFileReportsEachRetiredKeyApartFromDriftAndUnmanaged(t *testing.T) 
 		t.Fatal("an absent retired key made the file drift")
 	}
 }
+
+func TestIsShrinkRefusalRecognisesAShrinkErrorsOwnText(t *testing.T) {
+	if !IsShrinkRefusal((&ShrinkError{Dropped: []string{"A"}}).Error()) {
+		t.Fatal("a ShrinkError's text is not recognised as one")
+	}
+	if IsShrinkRefusal((&MissingKeysError{Project: "p", Keys: []string{"A"}}).Error()) {
+		t.Fatal("another refusal was taken for a shrink")
+	}
+}

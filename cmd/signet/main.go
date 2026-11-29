@@ -3464,7 +3464,7 @@ func renderState(t *store.Target, cfg store.GHRenderConfig, want map[string]stri
 			// both, or the waiver an operator just ran and had refused by GitHub reads
 			// as never attempted. Only a refusal that IS the shrink is already said;
 			// a refusal for another cause (an unresolved key) keeps its own text.
-			shrinkRefusal := t.LastState == store.TargetRefused && strings.HasPrefix(t.LastError, "this render drops ")
+			shrinkRefusal := t.LastState == store.TargetRefused && syncpkg.IsShrinkRefusal(t.LastError)
 			if t.LastError != "" && !shrinkRefusal && (t.LastState == store.TargetRefused || stateHidesItsReason(t, state.judged)) {
 				reason += "; " + stateReason(t)
 			}
@@ -4001,29 +4001,51 @@ func checkShrinkWaiver(allowShrink bool, ref string, renderTargets []store.Targe
 	if !allowShrink {
 		return nil
 	}
-	waived, shrinking := len(renderTargets), []string(nil)
-	if ref != "" {
-		var err error
-		if shrinking, err = shrinkingTargets(renderTargets); err != nil {
-			return err
+	if ref == "" {
+		if len(renderTargets) > 1 {
+			return fmt.Errorf("--allow-shrink would disarm the shrink guard for all %d rendered targets in this run, not just the one you mean — narrow it with `--secret <project>/<NAME>`", len(renderTargets))
 		}
-		waived = len(shrinking)
-	}
-	if waived <= 1 {
 		return nil
 	}
-	if ref == "" {
-		return fmt.Errorf("--allow-shrink would disarm the shrink guard for all %d rendered targets in this run, not just the one you mean — narrow it with `--secret <project>/<NAME>`", waived)
+	_, name, err := parseSecretRef(ref)
+	if err != nil {
+		return err
 	}
-	return fmt.Errorf("--allow-shrink would disarm the shrink guard for all %d rendered targets that drop keys on this sync (%s), not just the one you mean", waived, strings.Join(shrinking, ", "))
+	shrinking, err := shrinkingTargets(renderTargets)
+	if err != nil {
+		return err
+	}
+	if len(shrinking) <= 1 {
+		return nil
+	}
+	// Several targets shrink. Naming the key is a specific waiver exactly when
+	// the key is all each of them drops: that is the decommission shape (the same
+	// key retired from every render that carried it), and refusing it left no
+	// command that worked. A target that would ALSO lose some other key is the
+	// "more than you meant" case the guard exists for, and is still refused.
+	var extra []string
+	for _, s := range shrinking {
+		if len(s.dropped) != 1 || s.dropped[0] != name {
+			extra = append(extra, fmt.Sprintf("%s (drops %s)", s.dest, strings.Join(s.dropped, ", ")))
+		}
+	}
+	if len(extra) > 0 {
+		return fmt.Errorf("--allow-shrink with --secret %s would also waive keys you did not name on %d rendered targets: %s — waive them one at a time after `signet target add-key`-ing the unintended keys back, or drop only %s everywhere first", ref, len(extra), strings.Join(extra, "; "), name)
+	}
+	return nil
 }
 
 // shrinkingTargets names the rendered targets whose next push would deliver
 // fewer keys than their last — the ones a shrink waiver actually disarms.
 // Decided exactly as PushRender decides it: a recorded previous key set, minus
 // the current one.
-func shrinkingTargets(targets []store.Target) ([]string, error) {
-	var out []string
+type shrinkingTarget struct {
+	dest    string
+	dropped []string
+}
+
+func shrinkingTargets(targets []store.Target) ([]shrinkingTarget, error) {
+	var out []shrinkingTarget
 	for i := range targets {
 		cfg, err := targets[i].GHRenderConfig()
 		if err != nil {
@@ -4033,8 +4055,11 @@ func shrinkingTargets(targets []store.Target) ([]string, error) {
 		if err != nil {
 			return nil, err
 		}
-		if pushed != nil && len(syncpkg.DroppedKeys(pushed, cfg.Keys)) > 0 {
-			out = append(out, cfg.Destination())
+		if pushed == nil {
+			continue
+		}
+		if dropped := syncpkg.DroppedKeys(pushed, cfg.Keys); len(dropped) > 0 {
+			out = append(out, shrinkingTarget{cfg.Destination(), dropped})
 		}
 	}
 	return out, nil
