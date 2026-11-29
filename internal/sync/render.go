@@ -71,8 +71,16 @@ type ShrinkError struct {
 	Dropped []string
 }
 
+// shrinkRefusalPrefix opens every ShrinkError message; IsShrinkRefusal keys on it.
+const shrinkRefusalPrefix = "this render drops "
+
+// IsShrinkRefusal reports whether a recorded refusal text is a ShrinkError's, so
+// views that quote a stored LastError can tell it from a refusal for another
+// cause without carrying their own copy of the sentence.
+func IsShrinkRefusal(msg string) bool { return strings.HasPrefix(msg, shrinkRefusalPrefix) }
+
 func (e *ShrinkError) Error() string {
-	return fmt.Sprintf("this render drops %d key(s) the last push delivered: %s — they would become empty in the deployed environment; re-add them, or pass --allow-shrink if the removal is deliberate",
+	return fmt.Sprintf(shrinkRefusalPrefix+"%d key(s) the last push delivered: %s — they would become empty in the deployed environment; re-add them, or pass --allow-shrink if the removal is deliberate",
 		len(e.Dropped), strings.Join(e.Dropped, ", "))
 }
 

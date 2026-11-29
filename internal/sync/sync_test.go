@@ -123,7 +123,7 @@ func TestCheckFileDrift(t *testing.T) {
 	os.WriteFile(path, []byte("A=1\nB=wrong\nEXTRA=x\n"), 0o600)
 
 	want := map[string]string{"A": "1", "B": "2", "C": "3"}
-	d := CheckFile(path, want, []string{"A", "B", "C"})
+	d := CheckFile(path, want, []string{"A", "B", "C"}, nil)
 	if d.MissingFile {
 		t.Fatal("file exists")
 	}
@@ -141,7 +141,7 @@ func TestCheckFileDrift(t *testing.T) {
 		t.Fatal("drifted file reported clean")
 	}
 
-	missing := CheckFile(filepath.Join(dir, "nope"), want, []string{"A"})
+	missing := CheckFile(filepath.Join(dir, "nope"), want, []string{"A"}, nil)
 	if !missing.MissingFile || missing.Clean() {
 		t.Fatal("missing file not reported")
 	}
@@ -155,7 +155,7 @@ func TestCheckFileUnreadable(t *testing.T) {
 	if err := os.WriteFile(path, []byte("A=1\nnot a pair\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	d := CheckFile(path, map[string]string{"A": "1"}, []string{"A"})
+	d := CheckFile(path, map[string]string{"A": "1"}, []string{"A"}, nil)
 	if d.Unreadable == "" {
 		t.Fatal("unparseable file not reported as unreadable")
 	}
@@ -167,5 +167,41 @@ func TestCheckFileUnreadable(t *testing.T) {
 	}
 	if len(d.Keys) != 0 {
 		t.Fatalf("per-key drift invented for a file that was never parsed: %v", d.Keys)
+	}
+}
+
+func TestCheckFileReportsEachRetiredKeyApartFromDriftAndUnmanaged(t *testing.T) {
+	path := filepath.Join(t.TempDir(), ".env")
+	if err := os.WriteFile(path, []byte("A=1\nPENDING=p\nDIFFERS=other\nHAND=x\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{"A": "1", "PENDING": "p", "DIFFERS": "vault", "GONE": "g"}
+	d := CheckFile(path, want, []string{"A"}, []string{"DIFFERS", "GONE", "PENDING"})
+
+	got := map[string]string{}
+	for _, r := range d.Retired {
+		got[r.Key] = r.State
+	}
+	if got["PENDING"] != "pending" || got["DIFFERS"] != "differs" || got["GONE"] != "gone" {
+		t.Fatalf("retired = %v", got)
+	}
+	if len(d.Unmanaged) != 1 || d.Unmanaged[0] != "HAND" {
+		t.Fatalf("a retired key was reported as unmanaged (or the real one lost): %v", d.Unmanaged)
+	}
+	if d.Clean() || !d.RetiredDiffers() {
+		t.Fatalf("a file with pending and differing retired keys read as clean: %+v", d)
+	}
+	// Only a key that is already gone leaves the file as it should be.
+	if !CheckFile(path, want, []string{"A"}, []string{"GONE"}).Clean() {
+		t.Fatal("an absent retired key made the file drift")
+	}
+}
+
+func TestIsShrinkRefusalRecognisesAShrinkErrorsOwnText(t *testing.T) {
+	if !IsShrinkRefusal((&ShrinkError{Dropped: []string{"A"}}).Error()) {
+		t.Fatal("a ShrinkError's text is not recognised as one")
+	}
+	if IsShrinkRefusal((&MissingKeysError{Project: "p", Keys: []string{"A"}}).Error()) {
+		t.Fatal("another refusal was taken for a shrink")
 	}
 }

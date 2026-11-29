@@ -91,7 +91,7 @@ func TestRenderingAScryptDerivedSecretTwiceReportsNoDrift(t *testing.T) {
 
 	// And the report a deploy script gates on agrees. Both views: the library
 	// check the mirror uses, and the command itself.
-	drift := sync.CheckFile(env, mustValues(t, st), []string{"DRYDOCK_AUTH_PASSWORD_HASH"})
+	drift := sync.CheckFile(env, mustValues(t, st), []string{"DRYDOCK_AUTH_PASSWORD_HASH"}, nil)
 	for _, k := range drift.Keys {
 		if k.State != "ok" {
 			t.Errorf("key %s is %q after rendering twice, want ok", k.Key, k.State)
@@ -122,7 +122,7 @@ func TestRotatingTheHashedPasswordIsDriftOnTheHash(t *testing.T) {
 
 	setValue(t, "drydock", "DRYDOCK_AUTH_PASSWORD", "rotated99")
 
-	drift := sync.CheckFile(env, mustValues(t, st), []string{"DRYDOCK_AUTH_PASSWORD_HASH"})
+	drift := sync.CheckFile(env, mustValues(t, st), []string{"DRYDOCK_AUTH_PASSWORD_HASH"}, nil)
 	if len(drift.Keys) != 1 || drift.Keys[0].State != "changed" {
 		t.Fatalf("render --check missed a rotated input behind a hash: %+v", drift.Keys)
 	}

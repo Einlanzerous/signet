@@ -70,7 +70,7 @@ func TestDerivedValueFollowsARotatedInputAcrossProjects(t *testing.T) {
 
 	// The assertion that would have failed before this feature: the file is now
 	// stale, and check has to say so.
-	drift := sync.CheckFile(env, mustValues(t, st), []string{"DRYDOCK_DATABASE_URL"})
+	drift := sync.CheckFile(env, mustValues(t, st), []string{"DRYDOCK_DATABASE_URL"}, nil)
 	changed := false
 	for _, k := range drift.Keys {
 		if k.Key == "DRYDOCK_DATABASE_URL" && k.State == "changed" {

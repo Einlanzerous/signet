@@ -12,6 +12,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -142,6 +143,33 @@ func (s *Store) Mutate(fn func(*Mutation) (AuditRecord, error)) (*AuditEntry, er
 // see there for why both are needed. It is a function rather than a method
 // because Go does not allow methods to introduce type parameters.
 func MutateValue[T any](s *Store, fn func(*Mutation) (T, AuditRecord, error)) (T, *AuditEntry, error) {
+	v, entries, err := MutateValueN(s, func(m *Mutation) (T, []AuditRecord, error) {
+		v, rec, err := fn(m)
+		return v, []AuditRecord{rec}, err
+	})
+	if err != nil {
+		var zero T
+		return zero, nil, err
+	}
+	return v, entries[0], nil
+}
+
+// MutateValueN is MutateValue for a change that is several ledger facts: one
+// entry per record, all appended in the same transaction as the change, so
+// either every one lands with it or none does.
+//
+// It exists because the alternative at a call site is a loop of Mutate calls,
+// and a loop is not atomic: a failure on the second leaves the first change
+// committed with the rest unrecorded and unapplied, which is the half-written
+// state this package is built to make impossible. rm-key names N keys and
+// writes N entries so that `audit --secret` finds each one; they belong to one
+// change and share its fate.
+//
+// At least one record is required: a mutation with no entry is exactly what
+// Mutate refuses to allow. The records are built after the change, so they
+// are validated as they are appended, inside the transaction: a bad one rolls
+// the whole change back.
+func MutateValueN[T any](s *Store, fn func(*Mutation) (T, []AuditRecord, error)) (T, []*AuditEntry, error) {
 	var zero T
 
 	s.mu.Lock()
@@ -156,18 +184,25 @@ func MutateValue[T any](s *Store, fn func(*Mutation) (T, AuditRecord, error)) (T
 	}
 	defer tx.Rollback()
 
-	v, rec, err := fn(&Mutation{tx: tx})
+	v, recs, err := fn(&Mutation{tx: tx})
 	if err != nil {
 		return zero, nil, err
 	}
-	e, err := appendAuditTx(tx, rec)
-	if err != nil {
-		return zero, nil, err
+	if len(recs) == 0 {
+		return zero, nil, errors.New("mutate: a change with no ledger entry is refused")
+	}
+	entries := make([]*AuditEntry, 0, len(recs))
+	for _, rec := range recs {
+		e, err := appendAuditTx(tx, rec)
+		if err != nil {
+			return zero, nil, err
+		}
+		entries = append(entries, e)
 	}
 	if err := tx.Commit(); err != nil {
 		return zero, nil, fmt.Errorf("mutate: commit: %w", err)
 	}
-	return v, e, nil
+	return v, entries, nil
 }
 
 // newID returns a random 128-bit hex identifier.
