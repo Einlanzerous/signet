@@ -1834,6 +1834,11 @@ func renderedTargetNote(t *store.Target, s shownState) renderNote {
 		//
 		// GHState returns "error" only when LastError is non-empty, so there is
 		// no empty-reason branch to write.
+		// With a pending shrink the derived reason already carries the error (see
+		// renderState) and says that a plain sync is not the next step.
+		if s.reason != "" {
+			return renderNote{text: s.reason}
+		}
 		return renderNote{text: stateReason(t), wantsSync: true}
 	case "in sync":
 		return renderNote{text: "in sync — this render changed nothing it delivers"}
@@ -3269,12 +3274,13 @@ func (s shownState) because(reason string) shownState {
 // marked row without a note (or a note with no marked row to explain) stays
 // unrepresentable across BOTH sources of a reason.
 //
-// A derived reason wins over a quoted one, though today nothing produces both:
-// the states that carry history are the ones GHState answers, and the states
-// that carry a condition are answered before GHState is reached. The precedence
-// is stated rather than left to chance because the derived reason is the one
-// recomputed from current state, and a stale quotation should never displace it
-// if a future state does carry both.
+// A derived reason wins over a quoted one. Two derived reasons are produced
+// before GHState is reached (empty, incomplete) and never carry history; the
+// pending shrink is derived AFTER it, on a state that can, so renderState
+// composes the quoted error into that reason itself rather than leaving the
+// precedence to drop it. The precedence stays because the derived reason is the
+// one recomputed from current state, and a stale quotation should never displace
+// it.
 func stateReasonFor(t *store.Target, s shownState) string {
 	if s.reason != "" {
 		return s.reason
@@ -3454,7 +3460,15 @@ func renderState(t *store.Target, cfg store.GHRenderConfig, want map[string]stri
 	pushed, perr := t.PushedKeys()
 	if perr == nil {
 		if dropped := syncpkg.DroppedKeys(pushed, cfg.Keys); len(dropped) > 0 {
-			state = state.because(pendingShrinkReason(t.Project, dropped))
+			reason := pendingShrinkReason(t.Project, dropped)
+			// A push that FAILED leaves its error as the only account of why the
+			// destination is behind, and a derived reason outranks a quoted one: show
+			// both, or the waiver an operator just ran and had refused by GitHub reads
+			// as never attempted. A refusal's own text is the shrink, already said.
+			if t.LastError != "" && t.LastState != store.TargetRefused && stateHidesItsReason(t, state.judged) {
+				reason += "; " + stateReason(t)
+			}
+			state = state.because(reason)
 		}
 	}
 	return state, nil
@@ -3823,8 +3837,15 @@ func runSync(args []string) error {
 	// — including the ones the operator was not thinking about. Narrowing the
 	// run is what makes the waiver specific, so it is required rather than
 	// assumed.
-	if *allowShrink && len(renderTargets) > 1 {
-		return fmt.Errorf("--allow-shrink would disarm the shrink guard for all %d rendered targets in this run, not just the one you mean — narrow it with `--secret <project>/<NAME>`", len(renderTargets))
+	//
+	// What the waiver disarms is the guard on targets that would actually shrink,
+	// so once a run is narrowed with --secret that is what is counted: another
+	// rendered target that merely still carries the key delivers a blob no shorter
+	// than its last, so it has nothing to waive. Counting every selected target refused the very
+	// command rm-key prints whenever a second render also carried the key. An
+	// unfiltered run is still refused for more than one target, as before.
+	if err := checkShrinkWaiver(*allowShrink, *ref, renderTargets); err != nil {
+		return err
 	}
 
 	if *check {
@@ -3971,6 +3992,52 @@ func syncVerdict(pushed, failed, unrecorded int) (summary string, exitCode int) 
 		return summary, exitUnrecorded
 	}
 	return summary, 0
+}
+
+// checkShrinkWaiver refuses an --allow-shrink that would disarm the guard for
+// more than the one target the operator means. See runSync for why the count
+// differs between a narrowed and an unfiltered run.
+func checkShrinkWaiver(allowShrink bool, ref string, renderTargets []store.Target) error {
+	if !allowShrink {
+		return nil
+	}
+	waived, shrinking := len(renderTargets), []string(nil)
+	if ref != "" {
+		var err error
+		if shrinking, err = shrinkingTargets(renderTargets); err != nil {
+			return err
+		}
+		waived = len(shrinking)
+	}
+	if waived <= 1 {
+		return nil
+	}
+	if ref == "" {
+		return fmt.Errorf("--allow-shrink would disarm the shrink guard for all %d rendered targets in this run, not just the one you mean — narrow it with `--secret <project>/<NAME>`", waived)
+	}
+	return fmt.Errorf("--allow-shrink would disarm the shrink guard for all %d rendered targets that drop keys on this sync (%s), not just the one you mean", waived, strings.Join(shrinking, ", "))
+}
+
+// shrinkingTargets names the rendered targets whose next push would deliver
+// fewer keys than their last — the ones a shrink waiver actually disarms.
+// Decided exactly as PushRender decides it: a recorded previous key set, minus
+// the current one.
+func shrinkingTargets(targets []store.Target) ([]string, error) {
+	var out []string
+	for i := range targets {
+		cfg, err := targets[i].GHRenderConfig()
+		if err != nil {
+			return nil, err
+		}
+		pushed, err := targets[i].PushedKeys()
+		if err != nil {
+			return nil, err
+		}
+		if pushed != nil && len(syncpkg.DroppedKeys(pushed, cfg.Keys)) > 0 {
+			out = append(out, cfg.Destination())
+		}
+	}
+	return out, nil
 }
 
 // renderTargetsToSync selects the rendered targets a run covers. An unfiltered

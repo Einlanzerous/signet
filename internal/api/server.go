@@ -564,7 +564,7 @@ func (s *Server) handleCommandSync(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
-	results, err := s.pushSecretAndRenders(ctx, sec, s.actor(r), role)
+	results, err := s.pushSecretAndRenders(ctx, sec, s.actor(r), role, true)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "%v", err)
 		return
@@ -581,12 +581,12 @@ func (s *Server) handleCommandSync(w http.ResponseWriter, r *http.Request) {
 // destinations leaves the environment serving the previous value with nothing
 // reporting a problem. That is the drift this target kind exists to end, and
 // rotate had already rediscovered it through its own door.
-func (s *Server) pushSecretAndRenders(ctx context.Context, sec *store.Secret, actor string, role store.ActorRole) ([]syncpkg.PushResult, error) {
+func (s *Server) pushSecretAndRenders(ctx context.Context, sec *store.Secret, actor string, role store.ActorRole, includeDropped bool) ([]syncpkg.PushResult, error) {
 	results, err := syncpkg.PushSecret(ctx, s.st, s.key, s.gh, sec, actor, role)
 	if err != nil {
 		return nil, err
 	}
-	rendered, err := s.renderTargetsFor(sec)
+	rendered, err := s.renderTargetsFor(sec, includeDropped)
 	if err != nil {
 		return nil, err
 	}
@@ -609,15 +609,35 @@ func (s *Server) pushSecretAndRenders(ctx context.Context, sec *store.Secret, ac
 }
 
 // renderTargetsFor returns the project's rendered targets that deliver sec: those
-// whose key set holds it and those whose last push did.
-func (s *Server) renderTargetsFor(sec *store.Secret) ([]store.Target, error) {
+// whose key set holds it and those whose last push did. The second
+// is included only for a sync (includeDropped).
+func (s *Server) renderTargetsFor(sec *store.Secret, includeDropped bool) ([]store.Target, error) {
 	all, err := s.st.RenderTargetsForProject(sec.Project)
 	if err != nil {
 		return nil, err
 	}
-	// Shared with the CLI's sync: two copies of this predicate is how one of them
-	// stops selecting a target the other still pushes.
-	return store.RenderTargetsCarrying(all, sec.Project, sec.Name)
+	// Shared with the CLI: two copies of this predicate is how one of them stops
+	// selecting a target the other still pushes.
+	carrying, err := store.RenderTargetsCarrying(all, sec.Project, sec.Name)
+	if err != nil || includeDropped {
+		return carrying, err
+	}
+	// A rotation delivers a NEW value, and a target whose key set no longer holds
+	// the secret has nowhere to put it: pushing it could only be refused as a
+	// shrink. `signet rotate` selects the same way (renderCoverage), so the two
+	// rotation paths agree. Only a sync, whose job is to settle what the
+	// destination holds, selects by what the last push delivered.
+	var out []store.Target
+	for _, t := range carrying {
+		cfg, err := t.GHRenderConfig()
+		if err != nil {
+			return nil, err
+		}
+		if cfg.Manages(sec.Name) {
+			out = append(out, t)
+		}
+	}
+	return out, nil
 }
 
 // projectValues resolves a project's current values, skipping the ones that
@@ -709,7 +729,7 @@ func (s *Server) handleCommandRotate(w http.ResponseWriter, r *http.Request) {
 		// rotation that updated only the secret's own destinations would leave
 		// the environment file holding the credential the vault has already
 		// replaced — and answer `{"rotated": true}` while it did.
-		if results, err := s.pushSecretAndRenders(ctx, sec, s.actor(r), role); err == nil {
+		if results, err := s.pushSecretAndRenders(ctx, sec, s.actor(r), role, false); err == nil {
 			resp["fan_out"] = results
 		} else {
 			resp["fan_out_error"] = err.Error()
