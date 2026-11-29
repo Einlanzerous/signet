@@ -1533,6 +1533,7 @@ func runRender(args []string) error {
 				fmt.Printf("  %-40s %s\n", name, problems[name])
 			}
 		}
+		retiredKept := false
 		for _, t := range targets {
 			cfg, err := t.FileConfig()
 			if err != nil {
@@ -1541,7 +1542,9 @@ func runRender(args []string) error {
 			// --check --prune is the dry run for a delete that cannot be undone,
 			// so it is answered rather than rejected: same report, framed as what
 			// --prune would take.
-			printDrift(syncpkg.CheckFile(cfg.Path, want, cfg.Keys), *prune, problems)
+			drift := syncpkg.CheckFile(cfg.Path, want, cfg.Keys, cfg.Retired)
+			printDrift(drift, *prune, problems)
+			retiredKept = retiredKept || drift.RetiredDiffers()
 		}
 		blocked := false
 		for i := range renderTargets {
@@ -1558,6 +1561,9 @@ func runRender(args []string) error {
 		if blocked {
 			return errRenderCheckBlocked
 		}
+		if retiredKept {
+			return errRetiredKept
+		}
 		return nil
 	}
 	// The secrets come back alongside the values because the ledger entries
@@ -1572,6 +1578,7 @@ func runRender(args []string) error {
 		return fmt.Errorf("project %s has only rendered targets, which `signet sync` delivers — there is no file to write", *project)
 	}
 
+	keptRetired := 0
 	for _, t := range targets {
 		cfg, err := t.FileConfig()
 		if err != nil {
@@ -1585,7 +1592,19 @@ func runRender(args []string) error {
 			}
 			pairs = append(pairs, envfile.Pair{Key: k, Value: v})
 		}
-		content, unmanaged, err := envfile.RenderInto(cfg.Path, pairs, *prune)
+		// A retired key is removed from the file only when the file holds the
+		// vault's value for it. Its secret has to resolve: rm-key refuses a
+		// secret that is not in the vault, so a missing one here is a vault that
+		// changed underneath the target, and guessing would delete the only copy.
+		retire := map[string]string{}
+		for _, k := range cfg.Retired {
+			v, ok := want[k]
+			if !ok {
+				return fmt.Errorf("file target %s retires key %s but the vault has no value for %s/%s to compare the file's against", cfg.Path, k, *project, k)
+			}
+			retire[k] = v
+		}
+		content, unmanaged, retirement, err := envfile.RenderIntoRetiring(cfg.Path, pairs, retire, *prune)
 		if err != nil {
 			return fmt.Errorf("%w — refusing to overwrite a file signet cannot read; fix it or move it aside", err)
 		}
@@ -1602,6 +1621,12 @@ func runRender(args []string) error {
 				verb = "DELETED"
 			}
 			note = fmt.Sprintf(", %d unmanaged %s: %s", len(unmanaged), verb, strings.Join(unmanaged, ", "))
+		}
+		if len(retirement.Removed) > 0 {
+			note += fmt.Sprintf(", %d retired removed: %s", len(retirement.Removed), strings.Join(retirement.Removed, ", "))
+		}
+		if len(retirement.Differs) > 0 {
+			note += fmt.Sprintf(", %d retired KEPT (file value differs): %s", len(retirement.Differs), strings.Join(retirement.Differs, ", "))
 		}
 		// The file is already written, so a failure here cannot be undone — but
 		// it leaves the target's recorded state describing the render before
@@ -1629,6 +1654,33 @@ func runRender(args []string) error {
 			return err
 		}
 		fmt.Printf("rendered %s (%d keys%s)\n", cfg.Path, len(pairs), note)
+		// Forgotten only after the file is written, and only the names this
+		// render settled. ClearRetired re-reads the list in its own transaction,
+		// so a name retired since this render began is left in it. A failure
+		// here is loud rather than swallowed: the list stays pending, and the
+		// next render is idempotent.
+		settled := append(append([]string(nil), retirement.Removed...), retirement.Absent...)
+		if len(settled) > 0 {
+			if _, err := a.st.Mutate(func(m *store.Mutation) (store.AuditRecord, error) {
+				n, err := m.ClearRetired(t.ID, settled)
+				if err != nil {
+					return store.AuditRecord{}, err
+				}
+				return store.AuditRecord{
+					Actor: cliActor(), Action: "target.retired-cleared", TargetID: t.ID,
+					Details:   fmt.Sprintf("%s → %s: %d retired key(s) settled by render: %s", *project, cfg.Path, n, strings.Join(settled, ", ")),
+					EventKind: store.KindTargetConfig, ActorRole: cliRole(),
+					Status: &store.AuditStatus{Outcome: store.OutcomeUpdated},
+				}, nil
+			}); err != nil {
+				return fmt.Errorf("rendered %s but could not clear its retired list (the next render will): %w", cfg.Path, err)
+			}
+		}
+		if len(retirement.Differs) > 0 {
+			keptRetired += len(retirement.Differs)
+			fmt.Printf("  NOT REMOVED: %s — retired, but %s holds a different value than the vault, so the line may be the only copy.\n", strings.Join(retirement.Differs, ", "), cfg.Path)
+			fmt.Printf("  `signet set --project %s --name KEY` puts the value you want in the vault, then render again (`signet import` would take the file's value but also put the key back under management)\n", *project)
+		}
 	}
 	// A rendered target delivers over the network, not to disk, so this command
 	// cannot touch it — but staying silent let `render` report success while
@@ -1667,6 +1719,9 @@ func runRender(args []string) error {
 		if undelivered > 0 {
 			fmt.Printf("run `signet sync` to deliver them\n")
 		}
+	}
+	if keptRetired > 0 {
+		return errRetiredKept
 	}
 	return nil
 }
@@ -1731,6 +1786,12 @@ func renderedTargetNote(t *store.Target, s shownState) renderNote {
 		// the decision that caused it, which is both the explanation and the
 		// fix — the shrink guard's refusal names `--allow-shrink` in its own
 		// text (SGNT-35).
+		// A pending shrink is the one stale target a plain sync cannot fix: it
+		// would refuse. The reason carries the waiver, so the group's "run
+		// `signet sync`" line is not earned by it.
+		if s.reason != "" {
+			return renderNote{text: "now stale — " + s.reason}
+		}
 		if stateHidesItsReason(t, state) {
 			return renderNote{text: fmt.Sprintf("now stale — %s", stateReason(t)), wantsSync: true}
 		}
@@ -1977,6 +2038,12 @@ func sortedKeys(m map[string]error) []string {
 // only part of it a deploy script can act on.
 var errRenderCheckBlocked = errors.New("rendered target(s) would not deliver what the live environment has — see the report above")
 
+// errRetiredKept is the verdict when a retired key could not be removed from a
+// file because the file's value is not the vault's. Non-zero in render and in
+// `render --check`: a deploy script that rendered to drop a key must not
+// proceed on a file that still holds it.
+var errRetiredKept = errors.New("retired key(s) were kept because the file's value differs from the vault's — see the report above")
+
 // printRenderCheck reports what a rendered target would deliver, and — given a
 // reference env file — how that differs from what is deployed today.
 //
@@ -2092,6 +2159,11 @@ func printRenderCheck(t *store.Target, project string, want map[string]string, p
 		}
 		fmt.Printf("  each would be delivered absent, and read as empty by whatever consumes the file\n")
 		fmt.Printf("  import them into the vault, then `signet target add-key --project %s --gh-secret %s --name ...`\n", project, cfg.SecretName)
+		// The advice above is right for a credential and wrong for a value another
+		// system owns (image pins tracked in git): signet should not hold a second
+		// copy of those. It was also once irreversible, which is no way to give
+		// advice; rm-key is the way back.
+		fmt.Printf("  if another system owns them, leave them unmanaged; `signet target rm-key --project %s --gh-secret %s --name ...` reverses an add-key\n", project, cfg.SecretName)
 	} else {
 		fmt.Printf("  covers every key in %s\n", against)
 	}
@@ -2132,12 +2204,40 @@ func printDrift(d syncpkg.FileDrift, prune bool, problems map[string]error) {
 			}
 		}
 	}
+	printRetired(d)
 	if len(d.Unmanaged) > 0 {
 		if prune {
 			fmt.Printf("  --prune WOULD DELETE these keys, which signet has no copy of: %s\n", strings.Join(d.Unmanaged, ", "))
 			return
 		}
 		fmt.Printf("  unmanaged keys in file (kept on render, --prune deletes them): %s\n", strings.Join(d.Unmanaged, ", "))
+	}
+}
+
+// printRetired reports the keys queued for removal from a file, which neither
+// "unmanaged" nor "drift" describes: signet knows exactly what they are and
+// what render will do about each.
+func printRetired(d syncpkg.FileDrift) {
+	var pending, differs, gone []string
+	for _, r := range d.Retired {
+		switch r.State {
+		case "pending":
+			pending = append(pending, r.Key)
+		case "differs":
+			differs = append(differs, r.Key)
+		case "gone":
+			gone = append(gone, r.Key)
+		}
+	}
+	if len(pending) > 0 {
+		fmt.Printf("  retired, still in the file — the next render removes them: %s\n", strings.Join(pending, ", "))
+	}
+	if len(differs) > 0 {
+		fmt.Printf("  retired, but the file holds a DIFFERENT value than the vault — render keeps them and exits non-zero: %s\n", strings.Join(differs, ", "))
+		fmt.Printf("    `signet set --project <p> --name KEY` puts the value you want in the vault, then render again; `signet import` would also put the key back under management\n")
+	}
+	if len(gone) > 0 {
+		fmt.Printf("  retired, already absent from the file — the next render only forgets them: %s\n", strings.Join(gone, ", "))
 	}
 }
 
@@ -2219,6 +2319,8 @@ const targetUsage = `usage:
   signet target add --project <p> --render-as-secret --gh-repo owner/name --gh-secret NAME [--gh-environment ENV] [--seed-from </path/to/.env>]
   signet target add-key --project <p> --path </path/to/.env> --name NAME[,NAME…]
   signet target add-key --project <p> --gh-secret NAME --name NAME[,NAME…]
+  signet target rm-key  --project <p> --path </path/to/.env> --name NAME[,NAME…]
+  signet target rm-key  --project <p> --gh-secret NAME [--gh-repo owner/name] [--gh-environment ENV] --name NAME[,NAME…]
   signet target rm  --secret <p>/<NAME> --gh-repo owner/name [--gh-environment ENV] [--gh-secret NAME]
   signet target rm  --project <p> --path </path/to/.env>
   signet target rm  --project <p> --gh-repo owner/name --gh-secret NAME [--gh-environment ENV]`
@@ -2236,6 +2338,8 @@ func runTarget(args []string) error {
 		return runTargetAdd(args[1:])
 	case "add-key":
 		return runTargetAddKey(args[1:])
+	case "rm-key":
+		return runTargetRmKey(args[1:])
 	default:
 		return fmt.Errorf("%s", targetUsage)
 	}
@@ -2928,14 +3032,14 @@ func runTargetList(args []string) error {
 			if err != nil {
 				return err
 			}
-			if wantSecret != nil && !cfg.Manages(wantSecret.Name) {
+			if wantSecret != nil && !cfg.Manages(wantSecret.Name) && !cfg.Retires(wantSecret.Name) {
 				continue
 			}
 			want, err := projectValues(t.Project)
 			if err != nil {
 				return err
 			}
-			drift := syncpkg.CheckFile(cfg.Path, want, cfg.Keys)
+			drift := syncpkg.CheckFile(cfg.Path, want, cfg.Keys, cfg.Retired)
 			// Under a secret filter, report that key's state — collapsing the
 			// whole file could pin another key's drift on the one asked about.
 			key := ""
@@ -3338,7 +3442,29 @@ func renderState(t *store.Target, cfg store.GHRenderConfig, want map[string]stri
 		}
 		return answered(word).because(renderConditionReason(err)), err
 	}
-	return answered(t.GHState(nil, vault.ValueDigest(key, content))), nil
+	state := answered(t.GHState(nil, vault.ValueDigest(key, content)))
+	// A key dropped from the set (target rm-key) is still in the destination
+	// until a sync delivers the shorter blob, and sync refuses that as a shrink
+	// unless waived. Said here, in the one function every view reads, so a pending
+	// shrink is as visible as a pending push and the three views cannot disagree
+	// about it. Derived from the recorded key set, not from LastError, so it holds
+	// before any push has been attempted and goes away when the waived push lands.
+	pushed, perr := t.PushedKeys()
+	if perr == nil {
+		if dropped := syncpkg.DroppedKeys(pushed, cfg.Keys); len(dropped) > 0 {
+			state = state.because(pendingShrinkReason(t.Project, dropped))
+		}
+	}
+	return state, nil
+}
+
+// pendingShrinkReason words a shrink the next sync would refuse, with the exact
+// waiver. Any dropped key selects the target (store.RenderTargetsCarrying), so
+// the first stands for all of them; the others are named so the operator sees
+// the whole change before waiving it.
+func pendingShrinkReason(project string, dropped []string) string {
+	return fmt.Sprintf("the next sync drops %d key(s) the destination still holds: %s — refused as a shrink until waived: "+
+		"`signet sync --secret %s/%s --allow-shrink`", len(dropped), strings.Join(dropped, ", "), project, dropped[0])
 }
 
 // fileState reduces a file target's drift to one word. With key set it reports
@@ -3356,6 +3482,24 @@ func fileState(d syncpkg.FileDrift, key string) string {
 		}
 		if ks.State != "ok" {
 			return ks.State
+		}
+	}
+	// A retired key is not in Keys, so the loop above never sees it. Reported
+	// after the managed keys: a missing or changed managed key is the more
+	// urgent word.
+	for _, r := range d.Retired {
+		if key != "" && r.Key != key {
+			continue
+		}
+		switch r.State {
+		case "differs":
+			return "retired (file differs)"
+		case "pending":
+			return "retired (pending removal)"
+		case "gone":
+			if key != "" {
+				return "retired (absent from file)"
+			}
 		}
 	}
 	return "in sync"
@@ -3458,6 +3602,12 @@ func runTargetRm(args []string) error {
 		}
 		fmt.Printf("target removed: %s → %s\n", *project, cfg.Path)
 		fmt.Printf("the file itself is untouched — delete %s by hand if you want it gone\n", cfg.Path)
+		if len(cfg.Retired) > 0 {
+			// Detaching forgets the removal queue with the target. Said, because the
+			// render that would have taken these out of the file will now never run.
+			fmt.Printf("%s still holds %d retired key(s) that render was going to remove: %s — remove them by hand\n",
+				cfg.Path, len(cfg.Retired), strings.Join(cfg.Retired, ", "))
+		}
 		return nil
 	}
 
@@ -3823,8 +3973,9 @@ func syncVerdict(pushed, failed, unrecorded int) (summary string, exitCode int) 
 
 // renderTargetsToSync selects the rendered targets a run covers. An unfiltered
 // run takes them all; a --secret filter keeps those whose key set contains that
-// secret, because the only way to sync one key of a blob is to deliver the
-// blob.
+// secret or whose last push delivered it, because the only way to sync one key
+// of a blob is to deliver the blob — and the way to waive the shrink for a key
+// `target rm-key` dropped is to name it.
 func renderTargetsToSync(st *store.Store, ref string, candidates []store.Secret) ([]store.Target, error) {
 	all, err := st.RenderTargets()
 	if err != nil {
@@ -3835,20 +3986,9 @@ func renderTargetsToSync(st *store.Store, ref string, candidates []store.Secret)
 	}
 	// One candidate, because a --secret filter is what put us here.
 	sec := candidates[0]
-	var out []store.Target
-	for _, t := range all {
-		if t.Project != sec.Project {
-			continue
-		}
-		cfg, err := t.GHRenderConfig()
-		if err != nil {
-			return nil, err
-		}
-		if cfg.Manages(sec.Name) {
-			out = append(out, t)
-		}
-	}
-	return out, nil
+	// The shared selector, so the CLI and the HTTP API cannot disagree about
+	// which targets a secret's push covers.
+	return store.RenderTargetsCarrying(all, sec.Project, sec.Name)
 }
 
 // checkRenders answers, for every rendered target a run covers, whether there
@@ -4089,7 +4229,7 @@ func runStatus(args []string) error {
 			if err != nil {
 				return err
 			}
-			fileByProject[p] = append(fileByProject[p], fileInfo{cfg, syncpkg.CheckFile(cfg.Path, want, cfg.Keys), ft.ID})
+			fileByProject[p] = append(fileByProject[p], fileInfo{cfg, syncpkg.CheckFile(cfg.Path, want, cfg.Keys, cfg.Retired), ft.ID})
 		}
 		rts, err := a.st.RenderTargetsForProject(p)
 		if err != nil {
@@ -4167,6 +4307,13 @@ func runStatus(args []string) error {
 			shownRenders[ri.target.ID] = true
 		}
 		for _, fi := range fileByProject[sec.Project] {
+			// A retired key is no longer managed but its line may still be in the
+			// file; saying nothing here would show it as undelivered ("-") while
+			// render has a removal pending for it.
+			if fi.cfg.Retires(sec.Name) {
+				tgt = append(tgt, fmt.Sprintf("file:%s [%s]", fi.cfg.Path, fileState(fi.drift, sec.Name)))
+				continue
+			}
 			if !fi.cfg.Manages(sec.Name) {
 				continue
 			}
@@ -4227,10 +4374,9 @@ func runStatus(args []string) error {
 				// The key count stands where a secret name would, which is how
 				// `target list` already names a rendered target as a subject
 				// rather than as a secret. It says what is true of any target
-				// that reaches this line: today only an empty one can, since
-				// add-key refuses a key with no secret behind it and nothing
-				// can be un-managed (SGNT-39), but the count does not become a
-				// false statement if that ever changes.
+				// that reaches this line: an empty one, which is a target created
+				// unseeded (rm-key refuses to empty one). The count would not
+				// become a false statement if another way in appeared.
 				dest := ri.cfg.Repo + dotted(ri.cfg.Environment) + "→" + ri.cfg.SecretName
 				fmt.Fprintf(w, "%s\t(%d keys)\t-\t-\t-\tgh-render:%s [%s]\n",
 					sec.Project, len(ri.cfg.Keys), dest, markState(ri.target, ri.state))
@@ -4431,4 +4577,219 @@ func signalName(sig os.Signal) string {
 		return "SIGINT"
 	}
 	return sig.String()
+}
+
+// ---- target rm-key ----------------------------------------------------------
+
+// rmKeyResult is what runTargetRmKey's transaction reports back.
+type rmKeyResult struct {
+	dropped []string
+	keys    int
+}
+
+// runTargetRmKey drops keys from a file or rendered target's key set without
+// detaching the target — the inverse of add-key.
+//
+// The two forms mean different things. On a file target the key's line is still
+// in the file, and render merges into it, so the key would stay for good as an
+// "unmanaged" one; rm-key therefore queues it in FileConfig.Retired and the next
+// render removes exactly that line. On a rendered target nothing is queued: the
+// blob is rebuilt from the key set at every push, and the push guard refuses the
+// shorter one as a shrink until waived, so the command says how.
+//
+// Per-target only. The secret, its gh-actions targets and every other target are
+// untouched: ANTHROPIC_API_KEY leaves a render and stays on its repo secret.
+// There is no gh-actions form because that kind has no key set; `target rm` is
+// its inverse, and the usage error says so rather than guessing.
+func runTargetRmKey(args []string) error {
+	fs := flag.NewFlagSet("target rm-key", flag.ExitOnError)
+	project := fs.String("project", "", "project (required)")
+	path := fs.String("path", "", "rendered file path (file targets)")
+	ghSecret := fs.String("gh-secret", "", "destination secret name (rendered targets)")
+	ghRepo := fs.String("gh-repo", "", "GitHub repo owner/name (rendered targets, when --gh-secret is ambiguous)")
+	ghEnv := fs.String("gh-environment", "", "deployment environment (rendered targets, when --gh-secret is ambiguous)")
+	name := fs.String("name", "", "secret name(s) to drop, comma-separated (required)")
+	ref := fs.String("secret", "", "not accepted: a gh-actions target has no key set")
+	fs.Parse(args)
+	if *ref != "" {
+		return fmt.Errorf("rm-key drops a key from a file or rendered target's key set; a per-secret GitHub target has none — detach it with `signet target rm --secret %s --gh-repo owner/name`", *ref)
+	}
+	if *project == "" || *name == "" || (*path == "") == (*ghSecret == "") {
+		return fmt.Errorf("%s", targetUsage)
+	}
+	var names []string
+	for _, n := range strings.Split(*name, ",") {
+		if n = strings.TrimSpace(n); n != "" {
+			names = append(names, n)
+		}
+	}
+	if len(names) == 0 {
+		return fmt.Errorf("%s", targetUsage)
+	}
+	if *ghSecret != "" {
+		return runTargetRmKeyRender(*project, *ghRepo, *ghEnv, *ghSecret, names)
+	}
+	// Normalized like add-key and rm, so the path that registered the target is
+	// the path that can narrow it.
+	abs, err := filepath.Abs(*path)
+	if err != nil {
+		return err
+	}
+	a, err := setup()
+	if err != nil {
+		return err
+	}
+	defer a.close()
+
+	// The vault has to hold a value for every key, because render will delete the
+	// line from the file and the vault is then the only copy. Resolved rather
+	// than merely present: a secret that exists with no value would make the
+	// render refuse for the whole file (see runRender), and a retire that arms
+	// that refusal is no better than a typo.
+	want, problems, err := a.projectValues(*project)
+	if err != nil {
+		return err
+	}
+	var managed store.FileConfig
+	if ft, err := a.st.FindFileTarget(*project, abs); err != nil {
+		return err
+	} else if ft != nil {
+		if managed, err = ft.FileConfig(); err != nil {
+			return err
+		}
+	}
+	for _, n := range names {
+		// A name the target does not manage is the transaction's refusal to word
+		// (with the list of what it does manage); a missing secret is only a
+		// problem for a key render would actually delete.
+		if !managed.Manages(n) {
+			continue
+		}
+		sec, err := a.st.GetSecret(*project, n)
+		if err != nil {
+			return err
+		}
+		if sec == nil {
+			return fmt.Errorf("no secret %s/%s — render would delete its line from %s and the vault would hold no copy; `signet import` or `signet set` it first", *project, n, abs)
+		}
+		if _, ok := want[n]; !ok {
+			reason := "it has no value"
+			if perr, broken := problems[n]; broken {
+				reason = perr.Error()
+			}
+			return fmt.Errorf("%s/%s cannot be resolved (%s) — render would delete its line from %s with nothing in the vault to restore it from", *project, n, reason, abs)
+		}
+	}
+
+	res, _, err := store.MutateValueN(a.st, func(m *store.Mutation) (rmKeyResult, []store.AuditRecord, error) {
+		// Looked up in the transaction that writes, and the secrets re-read in
+		// it: the pre-checks above are a courtesy for a good message, and these
+		// are the gate.
+		t, err := m.FindFileTarget(*project, abs)
+		if err != nil {
+			return rmKeyResult{}, nil, err
+		}
+		if t == nil {
+			return rmKeyResult{}, nil, fmt.Errorf("no file target %s in project %s — `signet target list --project %s` shows what is attached", abs, *project, *project)
+		}
+		// The target validates the names first (managed, and not the last key), so
+		// the refusal an operator sees for a typo is the one that lists what the
+		// target manages.
+		t, dropped, err := m.RetireFileKeys(t, names)
+		if err != nil {
+			return rmKeyResult{}, nil, err
+		}
+		ids := map[string]string{}
+		for _, n := range dropped {
+			sec, err := m.GetSecret(*project, n)
+			if err != nil {
+				return rmKeyResult{}, nil, err
+			}
+			if sec == nil {
+				return rmKeyResult{}, nil, fmt.Errorf("no secret %s/%s — render would delete its line from %s and the vault would hold no copy", *project, n, abs)
+			}
+			ids[n] = sec.ID
+		}
+		cfg, err := t.FileConfig()
+		if err != nil {
+			return rmKeyResult{}, nil, err
+		}
+		var recs []store.AuditRecord
+		for _, n := range dropped {
+			recs = append(recs, store.AuditRecord{
+				Actor: cliActor(), Action: "target.rm-key", SecretID: ids[n], TargetID: t.ID,
+				Details:   fmt.Sprintf("%s → %s −%s (%d keys left; render removes the line)", *project, abs, n, len(cfg.Keys)),
+				EventKind: store.KindTargetConfig, ActorRole: cliRole(),
+				Status: &store.AuditStatus{Outcome: store.OutcomeRemoved},
+			})
+		}
+		return rmKeyResult{dropped: dropped, keys: len(cfg.Keys)}, recs, nil
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Printf("target updated: %s → %s now manages %d keys; retired: %s\n", *project, abs, res.keys, strings.Join(res.dropped, ", "))
+	fmt.Printf("run `signet render --project %s` to remove exactly those lines from the file\n", *project)
+	return nil
+}
+
+// runTargetRmKeyRender drops keys from a rendered target's key set. Unlike the
+// file form it does not require the secret to exist: a stale key must be
+// droppable, and the blob is rebuilt from the vault at push time.
+func runTargetRmKeyRender(project, ghRepo, ghEnv, ghSecret string, names []string) error {
+	a, err := setup()
+	if err != nil {
+		return err
+	}
+	defer a.close()
+
+	res, _, err := store.MutateValueN(a.st, func(m *store.Mutation) (rmKeyResult, []store.AuditRecord, error) {
+		t, err := findRenderTargetTx(m, project, ghRepo, ghEnv, ghSecret)
+		if err != nil {
+			return rmKeyResult{}, nil, err
+		}
+		t, dropped, err := m.RemoveRenderKeys(t, names)
+		if err != nil {
+			return rmKeyResult{}, nil, err
+		}
+		cfg, err := t.GHRenderConfig()
+		if err != nil {
+			return rmKeyResult{}, nil, err
+		}
+		var recs []store.AuditRecord
+		for _, n := range dropped {
+			// SecretID when the secret still exists, so `audit --secret p/K` shows
+			// where K stopped going; a stale key with no secret has only the target.
+			sec, err := m.GetSecret(project, n)
+			if err != nil {
+				return rmKeyResult{}, nil, err
+			}
+			rec := store.AuditRecord{
+				Actor: cliActor(), Action: "target.rm-key", TargetID: t.ID,
+				Details:   fmt.Sprintf("%s render → %s −%s (%d keys left)", project, cfg.Destination(), n, len(cfg.Keys)),
+				EventKind: store.KindTargetConfig, ActorRole: cliRole(),
+				Status: &store.AuditStatus{Outcome: store.OutcomeRemoved},
+			}
+			if sec != nil {
+				rec.SecretID = sec.ID
+			}
+			recs = append(recs, rec)
+		}
+		return rmKeyResult{dropped: dropped, keys: len(cfg.Keys)}, recs, nil
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Printf("target updated: %s render → %s now manages %d keys; dropped: %s\n", project, ghSecret, res.keys, strings.Join(res.dropped, ", "))
+	fmt.Printf("the destination still holds them until a sync delivers the shorter set, and `signet sync` refuses that as a shrink unless waived:\n")
+	// The waiver names a secret, so it must be one that exists: `sync --secret`
+	// refuses an unknown ref. A stale key with no secret cannot name the target.
+	for _, n := range res.dropped {
+		if sec, err := a.st.GetSecret(project, n); err == nil && sec != nil {
+			fmt.Printf("  signet sync --secret %s/%s --allow-shrink\n", project, n)
+			return nil
+		}
+	}
+	fmt.Printf("  none of them has a secret to name, so waive it for the whole run: `signet sync --allow-shrink` (refused when several rendered targets exist)\n")
+	return nil
 }

@@ -138,6 +138,12 @@ type TargetView struct {
 	LastPushedAt string             `json:"last_pushed_at,omitempty"`
 	LastError    string             `json:"last_error,omitempty"`
 	Keys         []syncpkg.KeyState `json:"keys,omitempty"`
+	// PendingDrop lists keys a rendered target's last push delivered and its key
+	// set no longer carries (target rm-key). The destination still holds them
+	// until a sync delivers the shorter blob, and that sync is refused as a
+	// shrink until waived — so a mirror that showed only "drift" would hide that
+	// a plain sync will not fix it.
+	PendingDrop []string `json:"pending_drop,omitempty"`
 }
 
 // SecretView is a secret's blind mirror representation. No values, ever.
@@ -253,7 +259,7 @@ func (s *Server) buildViews() ([]ProjectView, error) {
 			if err != nil {
 				return nil, err
 			}
-			checks = append(checks, fileCheck{ft, cfg, syncpkg.CheckFile(cfg.Path, want, cfg.Keys)})
+			checks = append(checks, fileCheck{ft, cfg, syncpkg.CheckFile(cfg.Path, want, cfg.Keys, cfg.Retired)})
 		}
 
 		renderTargets, err := s.st.RenderTargetsForProject(project)
@@ -261,8 +267,9 @@ func (s *Server) buildViews() ([]ProjectView, error) {
 			return nil, err
 		}
 		type renderCheck struct {
-			cfg   store.GHRenderConfig
-			state string
+			cfg      store.GHRenderConfig
+			state    string
+			dropping []string
 		}
 		var renders []renderCheck
 		for i := range renderTargets {
@@ -289,7 +296,11 @@ func (s *Server) buildViews() ([]ProjectView, error) {
 					state = renderTargets[i].GHState(nil, vault.ValueDigest(s.key, content))
 				}
 			}
-			renders = append(renders, renderCheck{cfg, state})
+			pushed, perr := renderTargets[i].PushedKeys()
+			if perr != nil {
+				return nil, perr
+			}
+			renders = append(renders, renderCheck{cfg, state, syncpkg.DroppedKeys(pushed, cfg.Keys)})
 		}
 
 		for i := range secs {
@@ -330,6 +341,9 @@ func (s *Server) buildViews() ([]ProjectView, error) {
 			for _, fc := range checks {
 				if state, managed := keyState(fc.drift, sec.Name, fc.cfg.Keys); managed {
 					sv.Targets = append(sv.Targets, TargetView{Kind: "file", Path: fc.cfg.Path, State: state})
+				} else if state, retired := retiredState(fc.drift, sec.Name); retired {
+					// No longer managed, but its line may still be in the file.
+					sv.Targets = append(sv.Targets, TargetView{Kind: "file", Path: fc.cfg.Path, State: state})
 				}
 			}
 			for i, rc := range renders {
@@ -338,7 +352,7 @@ func (s *Server) buildViews() ([]ProjectView, error) {
 				}
 				sv.Targets = append(sv.Targets, TargetView{
 					Kind: "gh-render", Repo: rc.cfg.Repo, Environment: rc.cfg.Environment,
-					SecretName: rc.cfg.SecretName, State: rc.state, KeyCount: len(rc.cfg.Keys),
+					SecretName: rc.cfg.SecretName, State: rc.state, KeyCount: len(rc.cfg.Keys), PendingDrop: rc.dropping,
 					LastPushedAt: renderTargets[i].LastPushedAt, LastError: renderTargets[i].LastError,
 				})
 			}
@@ -347,13 +361,33 @@ func (s *Server) buildViews() ([]ProjectView, error) {
 		for i, rc := range renders {
 			pv.Renders = append(pv.Renders, TargetView{
 				Kind: "gh-render", Repo: rc.cfg.Repo, Environment: rc.cfg.Environment,
-				SecretName: rc.cfg.SecretName, State: rc.state, KeyCount: len(rc.cfg.Keys),
+				SecretName: rc.cfg.SecretName, State: rc.state, KeyCount: len(rc.cfg.Keys), PendingDrop: rc.dropping,
 				LastPushedAt: renderTargets[i].LastPushedAt, LastError: renderTargets[i].LastError,
 			})
 		}
 		out = append(out, pv)
 	}
 	return out, nil
+}
+
+// retiredState reports a key that left a file target (target rm-key) and is
+// queued for removal from the file: retiring (render will remove it),
+// retired-differs (render will keep it, because the file's value is not the
+// vault's) or retired (already absent; the list awaits its next render).
+func retiredState(d syncpkg.FileDrift, key string) (string, bool) {
+	for _, r := range d.Retired {
+		if r.Key != key {
+			continue
+		}
+		switch r.State {
+		case "pending":
+			return "retiring", true
+		case "differs":
+			return "retired-differs", true
+		}
+		return "retired", true
+	}
+	return "", false
 }
 
 // keyState extracts one key's drift state from a file target's report.
@@ -574,23 +608,16 @@ func (s *Server) pushSecretAndRenders(ctx context.Context, sec *store.Secret, ac
 	return results, nil
 }
 
-// renderTargetsFor returns the project's rendered targets that carry sec.
+// renderTargetsFor returns the project's rendered targets that deliver sec: those
+// whose key set holds it and those whose last push did.
 func (s *Server) renderTargetsFor(sec *store.Secret) ([]store.Target, error) {
 	all, err := s.st.RenderTargetsForProject(sec.Project)
 	if err != nil {
 		return nil, err
 	}
-	var out []store.Target
-	for _, t := range all {
-		cfg, err := t.GHRenderConfig()
-		if err != nil {
-			return nil, err
-		}
-		if cfg.Manages(sec.Name) {
-			out = append(out, t)
-		}
-	}
-	return out, nil
+	// Shared with the CLI's sync: two copies of this predicate is how one of them
+	// stops selecting a target the other still pushes.
+	return store.RenderTargetsCarrying(all, sec.Project, sec.Name)
 }
 
 // projectValues resolves a project's current values, skipping the ones that

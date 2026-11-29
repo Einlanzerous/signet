@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strings"
 )
 
 // Target is a destination a secret (or a project's secrets) is delivered to.
@@ -52,6 +53,16 @@ type FileConfig struct {
 	Path string   `json:"path"`
 	Keys []string `json:"keys"`
 	Mode string   `json:"mode"`
+	// Retired names keys that left Keys (target rm-key) while their line may
+	// still be in the file. render merges into an existing file and keeps what it
+	// does not manage, so a key that merely left Keys would stay in the file for
+	// good; Retired is what lets render remove exactly that key and no other.
+	// It is cleared name by name once render has removed the line (ClearRetired),
+	// and a name re-added to Keys leaves it (UpsertFileTarget).
+	//
+	// A binary older than this field re-marshals the config without it, which
+	// would strand the key in the file; see the README before downgrading.
+	Retired []string `json:"retired,omitempty"`
 }
 
 // GHConfig is the config payload of a kind=gh-actions target, and the GitHub
@@ -142,6 +153,10 @@ func (c GHRenderConfig) Manages(key string) bool { return managesKey(c.Keys, key
 // Manages reports whether the file target carries key. Same invariant, same
 // reason as GHRenderConfig.Manages.
 func (c FileConfig) Manages(key string) bool { return managesKey(c.Keys, key) }
+
+// Retires reports whether key is retired from the file target and awaiting
+// removal from the file. Same sorted-set invariant as Manages.
+func (c FileConfig) Retires(key string) bool { return managesKey(c.Retired, key) }
 
 func managesKey(keys []string, key string) bool {
 	i := sort.SearchStrings(keys, key)
@@ -414,6 +429,11 @@ func (m *Mutation) UpsertFileTarget(project, path string, keys []string, mode st
 		}
 		before := existing[i].Config
 		cfg.Keys = mergeKeys(cfg.Keys, keys)
+		// Un-retire lives here, not at add-key or import, because both go
+		// through this function: a name put back under management must stop
+		// being queued for removal from the file, or the next render would
+		// delete the line the same command just asked it to keep.
+		cfg.Retired = withoutKeys(cfg.Retired, keys)
 		if mode != "" {
 			cfg.Mode = mode
 		}
@@ -758,6 +778,186 @@ func mergeKeys(a, b []string) []string {
 	for k := range set {
 		out = append(out, k)
 	}
+	sort.Strings(out)
+	return out
+}
+
+// withoutKeys returns keys minus drop, sorted. A nil result means empty, which
+// marshals away under omitempty.
+func withoutKeys(keys, drop []string) []string {
+	gone := make(map[string]bool, len(drop))
+	for _, k := range drop {
+		gone[k] = true
+	}
+	var out []string
+	for _, k := range keys {
+		if !gone[k] {
+			out = append(out, k)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// uniqueSorted deduplicates and sorts names, so an operator naming a key twice
+// does not get a "not managed" error for the second mention.
+func uniqueSorted(names []string) []string { return mergeKeys(nil, names) }
+
+// checkDroppable validates a request to drop names from a key set: every name
+// must be in it, and something must be left. It is here rather than in the CLI
+// because the API and any later caller get the same two refusals for free, and
+// because a key set that is silently emptied is exactly what EmptyRenderError
+// exists to refuse at push time — better refused at the door.
+func checkDroppable(keys, names []string, what string) error {
+	var unmanaged []string
+	for _, n := range names {
+		if !managesKey(keys, n) {
+			unmanaged = append(unmanaged, n)
+		}
+	}
+	if len(unmanaged) > 0 {
+		return fmt.Errorf("%s does not manage %s (it manages: %s)", what, strings.Join(unmanaged, ", "), strings.Join(keys, ", "))
+	}
+	if len(withoutKeys(keys, names)) == 0 {
+		return fmt.Errorf("that would leave %s with no keys — detach it with `signet target rm` instead", what)
+	}
+	return nil
+}
+
+// RetireFileKeys moves names from a file target's Keys to its Retired list, so
+// the next render removes exactly those lines from the file and leaves
+// everything else alone. It returns the updated target and the names dropped
+// (sorted, deduplicated).
+//
+// t must have been read through this mutation (FindFileTarget on Mutation):
+// the key set it decides from is the one the write replaces.
+func (m *Mutation) RetireFileKeys(t *Target, names []string) (*Target, []string, error) {
+	cfg, err := t.FileConfig()
+	if err != nil {
+		return nil, nil, err
+	}
+	names = uniqueSorted(names)
+	if err := checkDroppable(cfg.Keys, names, "file target "+cfg.Path); err != nil {
+		return nil, nil, err
+	}
+	cfg.Keys = withoutKeys(cfg.Keys, names)
+	cfg.Retired = mergeKeys(cfg.Retired, names)
+	raw, _ := json.Marshal(cfg)
+	if _, err := m.tx.Exec(`UPDATE targets SET config = ? WHERE id = ?`, string(raw), t.ID); err != nil {
+		return nil, nil, fmt.Errorf("retire file keys: %w", err)
+	}
+	t.Config = string(raw)
+	return t, names, nil
+}
+
+// ClearRetired removes names from a file target's Retired list, and only those
+// names, reporting how many it actually removed.
+//
+// It is a compare-and-remove rather than a write of the whole list. render
+// computes what it removed from the file outside any transaction, and a
+// `target rm-key` can land in between; writing back "the list as render saw it,
+// minus what it removed" would wipe that name from Retired while its line is
+// still in the file, which is the stranding Retired exists to prevent. The
+// config is re-read here, in the transaction that writes it.
+func (m *Mutation) ClearRetired(targetID string, names []string) (int, error) {
+	ts, err := m.queryTargets(`WHERE id = ? AND kind = 'file'`, targetID)
+	if err != nil {
+		return 0, err
+	}
+	if len(ts) == 0 {
+		return 0, fmt.Errorf("clear retired: no file target %s", targetID)
+	}
+	cfg, err := ts[0].FileConfig()
+	if err != nil {
+		return 0, err
+	}
+	kept := withoutKeys(cfg.Retired, names)
+	removed := len(cfg.Retired) - len(kept)
+	if removed == 0 {
+		return 0, nil
+	}
+	cfg.Retired = kept
+	raw, _ := json.Marshal(cfg)
+	if _, err := m.tx.Exec(`UPDATE targets SET config = ? WHERE id = ?`, string(raw), targetID); err != nil {
+		return 0, fmt.Errorf("clear retired: %w", err)
+	}
+	return removed, nil
+}
+
+// RemoveRenderKeys drops names from a gh-render target's key set — the inverse
+// of AddRenderKeys. Nothing is queued for removal as on a file target: the
+// blob is rebuilt whole from the key set at every push, so the key simply stops
+// being in it. The push guard (ShrinkError) is what then stands between this
+// and the live environment.
+func (m *Mutation) RemoveRenderKeys(t *Target, names []string) (*Target, []string, error) {
+	cfg, err := t.GHRenderConfig()
+	if err != nil {
+		return nil, nil, err
+	}
+	names = uniqueSorted(names)
+	if err := checkDroppable(cfg.Keys, names, "rendered target "+cfg.Destination()); err != nil {
+		return nil, nil, err
+	}
+	cfg.Keys = withoutKeys(cfg.Keys, names)
+	raw, _ := json.Marshal(cfg)
+	if _, err := m.tx.Exec(`UPDATE targets SET config = ? WHERE id = ?`, string(raw), t.ID); err != nil {
+		return nil, nil, fmt.Errorf("remove render keys: %w", err)
+	}
+	t.Config = string(raw)
+	return t, names, nil
+}
+
+// TargetsForSecret is the tx-scoped read of a secret's gh-actions targets.
+func (m *Mutation) TargetsForSecret(secretID string) ([]Target, error) {
+	return m.queryTargets(`WHERE secret_id = ? ORDER BY created_at, id`, secretID)
+}
+
+// FileTargetsForProject is the tx-scoped listing of a project's file targets.
+func (m *Mutation) FileTargetsForProject(project string) ([]Target, error) {
+	return m.queryTargets(`WHERE kind = 'file' AND project = ? ORDER BY created_at, id`, project)
+}
+
+// ListTargets is the tx-scoped listing of every target.
+func (m *Mutation) ListTargets() ([]Target, error) {
+	return m.queryTargets(`ORDER BY created_at, id`)
+}
+
+// RenderTargetsCarrying selects, from rendered targets, the ones that deliver
+// project/name: those whose key set contains it AND those whose last push did.
+//
+// The second half is the point. After `target rm-key` the key is no longer in
+// the set but the destination still holds it, and the shrink waiver
+// (`sync --secret p/K --allow-shrink`) has to be able to name the target by the
+// key it is dropping. Selecting by Keys alone left a guard with no working
+// waiver. The CLI and the HTTP API both select through here; two copies of
+// this predicate is how one of them comes to disagree about what a push covers.
+func RenderTargetsCarrying(all []Target, project, name string) ([]Target, error) {
+	var out []Target
+	for _, t := range all {
+		if t.Kind != "gh-render" || t.Project != project {
+			continue
+		}
+		cfg, err := t.GHRenderConfig()
+		if err != nil {
+			return nil, err
+		}
+		if cfg.Manages(name) {
+			out = append(out, t)
+			continue
+		}
+		pushed, err := t.PushedKeys()
+		if err != nil {
+			return nil, err
+		}
+		if managesKey(sortedCopy(pushed), name) {
+			out = append(out, t)
+		}
+	}
+	return out, nil
+}
+
+func sortedCopy(keys []string) []string {
+	out := append([]string(nil), keys...)
 	sort.Strings(out)
 	return out
 }

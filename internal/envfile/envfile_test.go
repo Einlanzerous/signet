@@ -521,3 +521,58 @@ func TestRenderIntoReplacesABlobHeaderItIsNowMergingInto(t *testing.T) {
 		t.Fatalf("unmanaged = %v", unmanaged)
 	}
 }
+
+// The file target's merge keeps what it does not manage, so a retired key would
+// stay forever; removing it by name must touch that line and no other — not the
+// hand-added key --prune would take with it.
+func TestRenderIntoRetiringRemovesOnlyTheRetiredKeyWhoseValueMatches(t *testing.T) {
+	file := strings.Replace(shaped, "UNMANAGED_TOKEN=hand-added-value\n", "UNMANAGED_TOKEN=hand-added-value\nRETIRED_ONE=r1\n", 1)
+	content, unmanaged, ret, err := RenderIntoRetiring(writeTemp(t, file), managed,
+		map[string]string{"RETIRED_ONE": "r1"}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(content, "RETIRED_ONE") {
+		t.Fatalf("the retired key is still in the file:\n%s", content)
+	}
+	for _, keep := range []string{"# Datadog", "UNMANAGED_TOKEN=hand-added-value", "export SEMAPHORE_ADMIN=rotated-admin", "# trailing note"} {
+		if !strings.Contains(content, keep) {
+			t.Fatalf("removing one retired key took %q with it:\n%s", keep, content)
+		}
+	}
+	if !reflect.DeepEqual(ret.Removed, []string{"RETIRED_ONE"}) || len(ret.Differs) != 0 {
+		t.Fatalf("retirement = %+v", ret)
+	}
+	if !reflect.DeepEqual(unmanaged, []string{"UNMANAGED_TOKEN"}) {
+		t.Fatalf("a retired key is reported as unmanaged, or the real one went missing: %v", unmanaged)
+	}
+}
+
+func TestRenderIntoRetiringKeepsARetiredKeyWhoseFileValueDiffers(t *testing.T) {
+	// The file's value is the only copy of something the vault does not hold.
+	for _, prune := range []bool{false, true} {
+		content, _, ret, err := RenderIntoRetiring(writeTemp(t, shaped), managed,
+			map[string]string{"UNMANAGED_TOKEN": "what-the-vault-has"}, prune)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(content, "UNMANAGED_TOKEN=hand-added-value") {
+			t.Fatalf("prune=%v: a differing value was deleted:\n%s", prune, content)
+		}
+		if !reflect.DeepEqual(ret.Differs, []string{"UNMANAGED_TOKEN"}) || len(ret.Removed) != 0 {
+			t.Fatalf("prune=%v: retirement = %+v", prune, ret)
+		}
+	}
+}
+
+func TestRenderIntoRetiringTreatsAnAbsentKeyAsSettled(t *testing.T) {
+	_, _, ret, err := RenderIntoRetiring(writeTemp(t, shaped), managed, map[string]string{"NEVER_THERE": "x"}, false)
+	if err != nil || !reflect.DeepEqual(ret.Absent, []string{"NEVER_THERE"}) {
+		t.Fatalf("retirement = %+v, err %v", ret, err)
+	}
+	// And a missing file: nothing to remove from, so everything is settled.
+	_, _, ret, err = RenderIntoRetiring(filepath.Join(t.TempDir(), "nope"), managed, map[string]string{"K": "x"}, false)
+	if err != nil || !reflect.DeepEqual(ret.Absent, []string{"K"}) {
+		t.Fatalf("missing file: retirement = %+v, err %v", ret, err)
+	}
+}

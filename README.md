@@ -20,6 +20,7 @@ signet target add --secret construct-server/RELEASE_BOT_PRIVATE_KEY \
     --gh-repo Einlanzerous/purser
 signet target list [--secret <p>/<NAME>] [--project <p>]
 signet target add-key --project <p> --path </path/.env> --name NAME
+signet target rm-key --project <p> --path </path/.env> --name NAME   # the inverse; render removes that line
 signet target rm --secret <p>/<NAME> --gh-repo owner/name   # detach only
 signet sync --check                                  # can the PAT reach every repo?
 signet sync                                          # seal & push to GitHub Actions
@@ -61,6 +62,41 @@ is *already* in trouble. Two consequences worth knowing:
 - Multi-line values (PEM keys) are written as literal blocks, not collapsed to
   backslash-escaped single lines, so a rotation does not change a file's format
   out from under `source .env` or compose's `env_file`.
+
+**Taking a key back out is `target rm-key`, and it is per target.** `add-key`
+had no inverse, so a key once added stayed (SGNT-39). `signet target rm-key`
+drops named keys from one target's key set without detaching the target; the
+secret and every other target are untouched, so `ANTHROPIC_API_KEY` can leave a
+render and stay on its repo secret. It refuses a name the target does not
+manage (listing what it does) and refuses to empty the target, which is
+`target rm`. A per-secret GitHub target has no key set: `rm-key --secret` is a
+usage error pointing at `target rm --secret`. Each dropped key writes its own
+ledger entry (found by `audit --secret p/K`), all in the one transaction as the
+change.
+
+- **File target.** `render` merges, so a key that merely left the key set would
+  stay in the file for good. rm-key therefore moves it to the target's `retired`
+  list, and the next `render` removes exactly that line — not the comments, not
+  the keys signet does not manage (that is what `--prune` would take), and not
+  the file's mode. It does so only when the file holds the vault's value for it;
+  if the value differs the line may be the only copy, so render keeps it, says
+  so, and exits non-zero. `render --check`, `status`, `target list` and the
+  mirror report a pending retired key (`retired (pending removal)`), and
+  `add-key` or `import` of the name puts it back. rm-key refuses a secret the
+  vault does not hold, since render would delete the line with no copy left.
+  A binary older than this field would re-save the target without its `retired`
+  list, so confirm `signet version` on the host before relying on it, and note
+  that `target rm` of a target with a pending list says the file still holds the
+  keys.
+- **Rendered target.** Nothing is queued: the blob is rebuilt from the key set at
+  every push, so the next `sync` simply carries one key fewer — and is refused as
+  a shrink, which is the point of that guard. rm-key prints the exact waiver,
+  `signet sync --secret p/K --allow-shrink`; selection by `--secret` matches a
+  target whose last push delivered K, not only one whose key set holds it (the
+  CLI and the API share one selector). `render --check`, `status` and `target
+  list` show the pending shrink before sync does, and the mirror carries it as
+  `pending_drop`. Until the waived sync runs, an unfiltered `sync` exits non-zero.
+  The HTTP API still cannot waive a shrink.
 
 **Being in the vault and being rendered are different states.** `set` stores a
 value; only `import` or `target add-key` records that a file *wants* it. `set`
@@ -522,7 +558,8 @@ would add. An empty report is what makes a first push safe.
 
 `--check` **exits non-zero** when it finds anything that would stop a push:
 keys that would be dropped, managed keys the vault cannot resolve, or a target
-that manages nothing at all. The report is printed in full either way, so the
+that manages nothing at all — or, for a file target, a retired key whose file
+value differs from the vault's, which render would refuse to remove. The report is printed in full either way, so the
 command is equally usable by eye and as a gate in a deploy script.
 
 ### A state marked `*` has a reason printed with it

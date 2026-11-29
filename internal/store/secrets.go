@@ -145,16 +145,42 @@ func (m *Mutation) SetDerivation(secretID, derivation string) error {
 	return nil
 }
 
+const listSecretsSQL = `
+        SELECT id, project, name, scope, status, generated, COALESCE(expires_at, ''), created_at, updated_at, derivation
+        FROM secrets ORDER BY project, name`
+
 // ListSecrets returns every secret ordered by project then name.
 func (s *Store) ListSecrets() ([]Secret, error) {
 	ctx, cancel := pooled()
 	defer cancel()
-	rows, err := s.db.QueryContext(ctx, `
-        SELECT id, project, name, scope, status, generated, COALESCE(expires_at, ''), created_at, updated_at, derivation
-        FROM secrets ORDER BY project, name`)
+	rows, err := s.db.QueryContext(ctx, listSecretsSQL)
 	if err != nil {
 		return nil, fmt.Errorf("list secrets: %w", err)
 	}
+	return scanSecrets(rows)
+}
+
+// ListSecrets is the tx-scoped listing, for a gate that decides a write from
+// the whole secret set (delete asks whether any derivation still reads a
+// secret). The Store variant reads outside the transaction, so a derive landing
+// between that read and the write would go unseen.
+func (m *Mutation) ListSecrets() ([]Secret, error) {
+	rows, err := m.tx.Query(listSecretsSQL)
+	if err != nil {
+		return nil, fmt.Errorf("list secrets: %w", err)
+	}
+	return scanSecrets(rows)
+}
+
+// GetSecret is the tx-scoped lookup by (project, name).
+func (m *Mutation) GetSecret(project, name string) (*Secret, error) {
+	row := m.tx.QueryRow(`
+        SELECT id, project, name, scope, status, generated, COALESCE(expires_at, ''), created_at, updated_at, derivation
+        FROM secrets WHERE project = ? AND name = ?`, project, name)
+	return scanSecret(row)
+}
+
+func scanSecrets(rows *sql.Rows) ([]Secret, error) {
 	defer rows.Close()
 	var out []Secret
 	for rows.Next() {

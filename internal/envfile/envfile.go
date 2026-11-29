@@ -394,23 +394,67 @@ func Map(pairs []Pair) map[string]string {
 // file and a canonical rewrite of it, so it does not rest on an error happening
 // to arrive unwrapped from wherever it was raised.
 func RenderInto(path string, pairs []Pair, prune bool) (content string, unmanaged []string, err error) {
+	content, unmanaged, _, err = RenderIntoRetiring(path, pairs, nil, prune)
+	return content, unmanaged, err
+}
+
+// Retirement is what a render did about the keys queued for removal.
+type Retirement struct {
+	// Removed were in the file with the vault's value, and are gone from the
+	// content.
+	Removed []string
+	// Absent were not in the file at all: nothing to remove, safe to forget.
+	Absent []string
+	// Differs are in the file with a value other than the vault's. They are KEPT:
+	// the line may be the only copy of that value, and deleting it would destroy
+	// something signet cannot restore.
+	Differs []string
+}
+
+// RenderIntoRetiring is RenderInto that also removes the keys in retire, but
+// only each one whose value in the file equals the value given for it.
+//
+// retire maps a key to the vault's value for it. A key retired from a target is
+// no longer in pairs, so merging would keep it as unmanaged; this removes it by
+// name without touching any other unmanaged key, which is what `--prune` cannot
+// promise. The caller must supply a value for every key it wants retired: a key
+// absent from the map is simply an unmanaged key to this function.
+//
+// Retired keys are never reported in unmanaged: they are not unknown to signet.
+func RenderIntoRetiring(path string, pairs []Pair, retire map[string]string, prune bool) (content string, unmanaged []string, ret Retirement, err error) {
 	doc, err := ParseDocumentFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
-		return Render(pairs), nil, nil
+		return Render(pairs), nil, Retirement{Absent: sortedKeysOf(retire)}, nil
 	}
 	if err != nil {
-		return "", nil, err
+		return "", nil, Retirement{}, err
 	}
 	if doc.isEmpty() {
-		return Render(pairs), nil, nil
+		return Render(pairs), nil, Retirement{Absent: sortedKeysOf(retire)}, nil
 	}
 	managed := make(map[string]bool, len(pairs))
 	for _, p := range pairs {
 		managed[p.Key] = true
 		doc.Set(p.Key, p.Value)
 	}
+	have := Map(doc.Pairs())
+	for _, k := range sortedKeysOf(retire) {
+		v, present := have[k]
+		switch {
+		case managed[k]:
+			// Re-added since the list was read; the Set above has already
+			// written the managed value. Not ours to remove.
+		case !present:
+			ret.Absent = append(ret.Absent, k)
+		case v == retire[k]:
+			doc.Remove(k)
+			ret.Removed = append(ret.Removed, k)
+		default:
+			ret.Differs = append(ret.Differs, k)
+		}
+	}
 	for _, k := range doc.Keys() {
-		if managed[k] {
+		if managed[k] || isRetiring(retire, k) {
 			continue
 		}
 		unmanaged = append(unmanaged, k)
@@ -419,7 +463,21 @@ func RenderInto(path string, pairs []Pair, prune bool) (content string, unmanage
 		}
 	}
 	doc.refreshHeader()
-	return doc.String(), unmanaged, nil
+	return doc.String(), unmanaged, ret, nil
+}
+
+func isRetiring(retire map[string]string, k string) bool {
+	_, ok := retire[k]
+	return ok
+}
+
+func sortedKeysOf(m map[string]string) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 // Render produces the canonical managed-file content: header, sorted keys.
