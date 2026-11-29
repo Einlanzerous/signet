@@ -3462,8 +3462,10 @@ func renderState(t *store.Target, cfg store.GHRenderConfig, want map[string]stri
 			// A push that FAILED leaves its error as the only account of why the
 			// destination is behind, and a derived reason outranks a quoted one: show
 			// both, or the waiver an operator just ran and had refused by GitHub reads
-			// as never attempted. A refusal's own text is the shrink, already said.
-			if t.LastError != "" && t.LastState != store.TargetRefused && stateHidesItsReason(t, state.judged) {
+			// as never attempted. Only a refusal that IS the shrink is already said;
+			// a refusal for another cause (an unresolved key) keeps its own text.
+			shrinkRefusal := t.LastState == store.TargetRefused && strings.HasPrefix(t.LastError, "this render drops ")
+			if t.LastError != "" && !shrinkRefusal && (t.LastState == store.TargetRefused || stateHidesItsReason(t, state.judged)) {
 				reason += "; " + stateReason(t)
 			}
 			state = state.because(reason)
