@@ -565,7 +565,7 @@ func (s *Store) DeletedSecretIDs(ref string) ([]string, error) {
 	ctx, cancel := pooled()
 	defer cancel()
 	rows, err := s.db.QueryContext(ctx, `
-        SELECT DISTINCT secret_id, MIN(seq) FROM audit_log
+        SELECT secret_id, MIN(seq) FROM audit_log
         WHERE event_kind = ? AND secret_id IS NOT NULL AND instr(details, ?) = 1
         GROUP BY secret_id ORDER BY MIN(seq)`, string(KindSecretDelete), "ref="+ref+" id=")
 	if err != nil {

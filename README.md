@@ -122,7 +122,9 @@ agent allowlist: each run is a human's decision.
 
 Once a secret is gone, `signet audit --secret p/NAME` shows its `secret.delete`
 entries (every one, if the name was deleted, recreated and deleted again) and the
-ledger of each deleted id, instead of an error. The mirror relays the new
+ledger of each deleted id, instead of an error. While a recreated secret of that
+name is live, the command follows the live one; the earlier incarnation's history is
+reachable through its `secret.delete` entry. The mirror relays the new
 `secret_delete` kind as an opaque string, and a deleted secret simply stops
 appearing in it.
 
