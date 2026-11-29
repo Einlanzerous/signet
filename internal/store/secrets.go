@@ -272,3 +272,52 @@ func scanVersion(row *sql.Row) (*Version, error) {
 	}
 	return &v, nil
 }
+
+// VersionCount returns how many versions a secret has. A derived secret has
+// none.
+func (s *Store) VersionCount(secretID string) (int, error) {
+	ctx, cancel := pooled()
+	defer cancel()
+	var n int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM secret_versions WHERE secret_id = ?`, secretID).Scan(&n); err != nil {
+		return 0, fmt.Errorf("count versions: %w", err)
+	}
+	return n, nil
+}
+
+// VersionCount is the tx-scoped count, for a record written in the same
+// transaction as the change it describes.
+func (m *Mutation) VersionCount(secretID string) (int, error) {
+	var n int
+	if err := m.tx.QueryRow(`SELECT COUNT(*) FROM secret_versions WHERE secret_id = ?`, secretID).Scan(&n); err != nil {
+		return 0, fmt.Errorf("count versions: %w", err)
+	}
+	return n, nil
+}
+
+// DeleteSecret erases a secret: every version, then the row. It is irreversible
+// and says nothing about whether anything still uses the secret — that gate
+// (resolve.DeleteBlockers) belongs to the caller, run in the same transaction,
+// because the answer needs the derivation graph and store cannot import it.
+//
+// What it does enforce is the one thing it can see: targets.secret_id is a
+// foreign key, so a gh-actions target still attached makes the delete fail
+// rather than orphan the destination, whatever the caller checked.
+//
+// The audit log is untouched. It is append-only, and audit_log.secret_id has no
+// foreign key, so every entry about this secret survives it.
+func (m *Mutation) DeleteSecret(id string) error {
+	if _, err := m.tx.Exec(`DELETE FROM secret_versions WHERE secret_id = ?`, id); err != nil {
+		return fmt.Errorf("delete secret versions: %w", err)
+	}
+	res, err := m.tx.Exec(`DELETE FROM secrets WHERE id = ?`, id)
+	if err != nil {
+		return fmt.Errorf("delete secret: %w", err)
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return fmt.Errorf("delete secret: %w", err)
+	} else if n == 0 {
+		return fmt.Errorf("delete secret: no secret %s", id)
+	}
+	return nil
+}

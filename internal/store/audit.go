@@ -53,6 +53,12 @@ const (
 	// KindRuleFire records a rule the daemon itself evaluated and fired.
 	// As with KindWebhookDelivery, this is not a re-log of Switchyard's rules.
 	KindRuleFire EventKind = "rule_fire"
+	// KindSecretDelete records a secret being erased from the vault: its versions
+	// and its row. The entry names the secret's ref and id and what was lost
+	// (version count, last value hash) and never a value. It is the one record of
+	// the secret that outlives it, which is why `audit --secret` can find it by
+	// ref once the secret is gone.
+	KindSecretDelete EventKind = "secret_delete"
 )
 
 var validKinds = map[EventKind]bool{
@@ -60,7 +66,7 @@ var validKinds = map[EventKind]bool{
 	KindRotation: true, KindSyncPush: true, KindRender: true,
 	KindTargetConfig: true, KindPolicyChange: true, KindDriftReconcile: true,
 	KindWatcherEvent: true, KindHealerAction: true,
-	KindWebhookDelivery: true, KindRuleFire: true,
+	KindWebhookDelivery: true, KindRuleFire: true, KindSecretDelete: true,
 }
 
 // ActorRole is the normalized identity class behind an entry. The free-text
@@ -546,4 +552,72 @@ func (s *Store) VerifyAudit() (bool, int64, int, error) {
 		return false, 0, total, err
 	}
 	return true, 0, total, nil
+}
+
+// DeletedSecretIDs returns the ids of every secret that was deleted under ref
+// (project/NAME), oldest first. A name can be deleted, recreated under a new id
+// and deleted again, so there can be several; each id's ledger is intact.
+//
+// Matched on the entry's own fixed-format prefix, `ref=<ref> id=`, with instr
+// rather than LIKE: secret names are full of underscores, which LIKE reads as a
+// wildcard.
+func (s *Store) DeletedSecretIDs(ref string) ([]string, error) {
+	ctx, cancel := pooled()
+	defer cancel()
+	rows, err := s.db.QueryContext(ctx, `
+        SELECT secret_id, MIN(seq) FROM audit_log
+        WHERE event_kind = ? AND secret_id IS NOT NULL AND instr(details, ?) = 1
+        GROUP BY secret_id ORDER BY MIN(seq)`, string(KindSecretDelete), "ref="+ref+" id=")
+	if err != nil {
+		return nil, fmt.Errorf("deleted secret ids: %w", err)
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		var seq int64
+		if err := rows.Scan(&id, &seq); err != nil {
+			return nil, fmt.Errorf("deleted secret ids: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+// ListAuditForSecrets is ListAudit across several secret ids, newest first.
+func (s *Store) ListAuditForSecrets(limit int, secretIDs []string) ([]AuditEntry, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	if len(secretIDs) == 0 {
+		return nil, nil
+	}
+	marks := strings.TrimSuffix(strings.Repeat("?,", len(secretIDs)), ",")
+	args := make([]any, 0, len(secretIDs)+1)
+	for _, id := range secretIDs {
+		args = append(args, id)
+	}
+	args = append(args, limit)
+	ctx, cancel := pooled()
+	defer cancel()
+	rows, err := s.db.QueryContext(ctx, `SELECT `+auditColumns+`
+        FROM audit_log WHERE secret_id IN (`+marks+`) ORDER BY seq DESC LIMIT ?`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list audit: %w", err)
+	}
+	defer rows.Close()
+	var out []AuditEntry
+	for rows.Next() {
+		e, statusJSON, err := scanEntry(rows)
+		if err != nil {
+			return nil, fmt.Errorf("list audit: %w", err)
+		}
+		if st, err := decodeStatus(statusJSON); err == nil {
+			e.Status = st
+		} else {
+			log.Printf("audit seq %d: status will not decode, serving the row without one: %v", e.Seq, err)
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
 }
