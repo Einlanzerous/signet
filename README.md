@@ -97,6 +97,13 @@ change.
   CLI and the API share one selector). `render --check`, `status` and `target
   list` show the pending shrink before sync does, and the mirror carries it as
   `pending_drop`. Until the waived sync runs, an unfiltered `sync` exits non-zero.
+  When the key is dropped from several renders, that one command still works:
+  a narrowed `--allow-shrink` is accepted while every shrinking target drops
+  exactly the named key, and refused (naming the extras) if one would also lose a
+  key you did not name. An unfiltered `--allow-shrink` is refused for more than one
+  target. A single shrinking target is waived whatever it drops; two renders that
+  each drop several keys have no single waiver (the refusal names the route: add
+  the unintended keys back, waive one key at a time).
   The HTTP API still cannot waive a shrink.
 
 **Erasing a secret is `signet delete`, and it is refused while anything still
