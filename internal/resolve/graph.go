@@ -28,6 +28,15 @@ func inputsOf(sec store.Secret) ([]derive.Ref, error) {
 	return out, nil
 }
 
+// SecretLister is what the derivation graph needs to be read: the whole secret
+// set. Both *store.Store and *store.Mutation satisfy it, which is the point: a
+// gate that decides a write (delete) reads through the Mutation, so a derive
+// that lands between the check and the write is seen, while a report reads
+// through the Store.
+type SecretLister interface {
+	ListSecrets() ([]store.Secret, error)
+}
+
 // Dependents returns every derived secret whose value changes when
 // (project, name) changes — following chains, not just direct references.
 //
@@ -40,7 +49,7 @@ func inputsOf(sec store.Secret) ([]derive.Ref, error) {
 // It lives here rather than in store because deciding what a template refers to
 // is derivation semantics, not persistence — store would have to import derive
 // and filter rows in Go to answer it, which is what this package is for.
-func Dependents(st *store.Store, project, name string) ([]store.Secret, error) {
+func Dependents(st SecretLister, project, name string) ([]store.Secret, error) {
 	all, err := st.ListSecrets()
 	if err != nil {
 		return nil, err

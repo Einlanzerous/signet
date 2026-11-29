@@ -93,6 +93,8 @@ func main() {
 		err = runDerive(args)
 	case "expire":
 		err = runExpire(args)
+	case "delete":
+		err = runDelete(args)
 	case "exec":
 		err = runExec(args)
 	case "sync":
@@ -138,7 +140,7 @@ func main() {
 }
 
 func usage(w io.Writer) {
-	fmt.Fprintln(w, "commands: init, import, set, generate, rotate, derive, expire, exec, reveal, render, target, sync, status, audit, serve, version")
+	fmt.Fprintln(w, "commands: init, import, set, generate, rotate, derive, expire, delete, exec, reveal, render, target, sync, status, audit, serve, version")
 }
 
 func isFlag(s string) bool { return len(s) > 0 && s[0] == '-' }
@@ -4464,6 +4466,7 @@ func runAudit(args []string) error {
 		}
 	}
 
+	var deleted []string
 	secretID := ""
 	if *ref != "" {
 		project, name, err := parseSecretRef(*ref)
@@ -4474,12 +4477,30 @@ func runAudit(args []string) error {
 		if err != nil {
 			return err
 		}
-		if sec == nil {
-			return fmt.Errorf("no secret %s/%s", project, name)
+		switch {
+		case sec != nil:
+			secretID = sec.ID
+		default:
+			// No live secret. Its ledger is not gone — the log is append-only and
+			// keys on the id — only the ref no longer resolves, so the way back is
+			// through the delete entries that recorded the ref and the id.
+			deleted, err = a.st.DeletedSecretIDs(project + "/" + name)
+			if err != nil {
+				return err
+			}
+			if len(deleted) == 0 {
+				return fmt.Errorf("no secret %s/%s, and no record of one that was deleted", project, name)
+			}
+			fmt.Printf("no live secret %s/%s; showing the ledger of %d deleted incarnation(s): %s\n",
+				project, name, len(deleted), strings.Join(deleted, ", "))
 		}
-		secretID = sec.ID
 	}
-	entries, err := a.st.ListAudit(*limit, secretID)
+	var entries []store.AuditEntry
+	if len(deleted) > 0 {
+		entries, err = a.st.ListAuditForSecrets(*limit, deleted)
+	} else {
+		entries, err = a.st.ListAudit(*limit, secretID)
+	}
 	if err != nil {
 		return err
 	}
@@ -4791,5 +4812,145 @@ func runTargetRmKeyRender(project, ghRepo, ghEnv, ghSecret string, names []strin
 		}
 	}
 	fmt.Printf("  none of them has a secret to name, so waive it for the whole run: `signet sync --allow-shrink` (refused when several rendered targets exist)\n")
+	return nil
+}
+
+// ---- delete -----------------------------------------------------------------
+
+// errDeleteBlocked is the verdict of a delete that something still depends on.
+// The report naming each blocker has already been printed (dry run) or is in
+// the error (--yes).
+var errDeleteBlocked = errors.New("something still delivers or reads this secret — see the blockers above")
+
+// runDelete erases one secret: its versions and its row. Irreversible, so it is
+// a dry run until --yes, and refused while anything still delivers the secret.
+//
+// There is deliberately no --project form. The question a deletion has to
+// answer is "does anything still deliver this?", and that is a fact about
+// targets. A project name proves nothing: a project can share a name with a dead
+// one while one of its secrets keeps a live GitHub target, and a per-project
+// rule would either refuse the orphan or delete the live one.
+//
+// The recovery for a mistaken delete is the credential's issuer, not signet,
+// which is why this is not allowlisted for agents: each run is a human's call
+// (CLAUDE.md 11). The audit entry survives — the log is append-only and keys on
+// the secret's id.
+func runDelete(args []string) error {
+	fs := flag.NewFlagSet("delete", flag.ExitOnError)
+	ref := fs.String("secret", "", "secret ref project/NAME (required)")
+	project := fs.String("project", "", "not accepted: deletion is per secret")
+	yes := fs.Bool("yes", false, "actually delete; without it this is a dry run")
+	fs.Parse(args)
+	if *project != "" {
+		return fmt.Errorf("delete is per secret, not per project — name one with --secret <project>/<NAME>; whether it may go depends on what still delivers it, which a project name does not tell you")
+	}
+	if *ref == "" || fs.NArg() != 0 {
+		return fmt.Errorf("usage: signet delete --secret <p>/<NAME> [--yes]")
+	}
+	p, n, err := parseSecretRef(*ref)
+	if err != nil {
+		return err
+	}
+	a, err := setup()
+	if err != nil {
+		return err
+	}
+	defer a.close()
+
+	if !*yes {
+		sec, err := a.st.GetSecret(p, n)
+		if err != nil {
+			return err
+		}
+		if sec == nil {
+			return fmt.Errorf("no secret %s/%s", p, n)
+		}
+		blockers, err := resolve.DeleteBlockers(a.st, sec)
+		if err != nil {
+			return err
+		}
+		versions, err := a.st.VersionCount(sec.ID)
+		if err != nil {
+			return err
+		}
+		vhash := "-"
+		if cur, err := a.st.CurrentVersion(sec.ID); err != nil {
+			return err
+		} else if cur != nil {
+			vhash = "#" + cur.VHash
+		}
+		fmt.Printf("dry run — would delete %s/%s: %d version(s), last value hash %s (- when it has none). This cannot be undone; the issuer is the only recovery. Its audit history stays.\n", p, n, versions, vhash)
+		if len(blockers) > 0 {
+			fmt.Printf("refused: %d thing(s) still use it:\n", len(blockers))
+			for _, b := range blockers {
+				fmt.Printf("  - %s\n", b)
+			}
+			return errDeleteBlocked
+		}
+		fmt.Printf("nothing delivers or reads it. Nothing was changed; re-run with --yes to delete it.\n")
+		return nil
+	}
+
+	type deleted struct {
+		versions int
+		vhash    string
+	}
+	res, _, err := store.MutateValue(a.st, func(m *store.Mutation) (deleted, store.AuditRecord, error) {
+		// Everything that decides the delete is read here, through the
+		// transaction. Read through the Store before it, the gate would be advisory:
+		// a `derive` or `target add` landing in between would be deleted under.
+		sec, err := m.GetSecret(p, n)
+		if err != nil {
+			return deleted{}, store.AuditRecord{}, err
+		}
+		if sec == nil {
+			return deleted{}, store.AuditRecord{}, fmt.Errorf("no secret %s/%s", p, n)
+		}
+		blockers, err := resolve.DeleteBlockers(m, sec)
+		if err != nil {
+			return deleted{}, store.AuditRecord{}, err
+		}
+		if len(blockers) > 0 {
+			return deleted{}, store.AuditRecord{}, fmt.Errorf("refusing to delete %s/%s — %d thing(s) still use it:\n  - %s",
+				p, n, len(blockers), strings.Join(blockers, "\n  - "))
+		}
+		versions, err := m.VersionCount(sec.ID)
+		if err != nil {
+			return deleted{}, store.AuditRecord{}, err
+		}
+		vhash := "-"
+		if cur, err := m.CurrentVersionForUpdate(sec.ID); err != nil {
+			return deleted{}, store.AuditRecord{}, err
+		} else if cur != nil {
+			vhash = cur.VHash
+		}
+		provenance := "issued"
+		switch {
+		case sec.Derived():
+			provenance = "derived"
+		case sec.Generated:
+			provenance = "minted"
+		}
+		if err := m.DeleteSecret(sec.ID); err != nil {
+			return deleted{}, store.AuditRecord{}, err
+		}
+		// A fixed format and no value: the ref and id to find it by, what was
+		// lost, and the keyed hash that identifies the last value without being
+		// it. audit_log reads this prefix back (Store.DeletedSecretIDs).
+		return deleted{versions, vhash}, store.AuditRecord{
+			Actor: cliActor(), Action: "secret.delete", SecretID: sec.ID,
+			Details:   fmt.Sprintf("ref=%s/%s id=%s versions=%d last_vhash=%s provenance=%s", p, n, sec.ID, versions, vhash, provenance),
+			EventKind: store.KindSecretDelete, ActorRole: cliRole(),
+			Status: &store.AuditStatus{Outcome: store.OutcomeRemoved},
+		}, nil
+	})
+	if err != nil {
+		return err
+	}
+	last := "no value hash"
+	if res.vhash != "-" {
+		last = "last value hash #" + res.vhash
+	}
+	fmt.Printf("deleted %s/%s (%d version(s), %s). Its audit history remains: `signet audit --secret %s/%s`\n", p, n, res.versions, last, p, n)
 	return nil
 }

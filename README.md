@@ -22,6 +22,7 @@ signet target list [--secret <p>/<NAME>] [--project <p>]
 signet target add-key --project <p> --path </path/.env> --name NAME
 signet target rm-key --project <p> --path </path/.env> --name NAME   # the inverse; render removes that line
 signet target rm --secret <p>/<NAME> --gh-repo owner/name   # detach only
+signet delete --secret <p>/<NAME> [--yes]           # erase a secret nothing delivers; dry run without --yes
 signet sync --check                                  # can the PAT reach every repo?
 signet sync                                          # seal & push to GitHub Actions
 signet render --project lyceum --check               # drift-check the env file
@@ -97,6 +98,33 @@ change.
   list` show the pending shrink before sync does, and the mirror carries it as
   `pending_drop`. Until the waived sync runs, an unfiltered `sync` exits non-zero.
   The HTTP API still cannot waive a shrink.
+
+**Erasing a secret is `signet delete`, and it is refused while anything still
+uses it.** A vault that only grows made "no target" ambiguous: was a secret
+deliberately undelivered, or not wired up yet? With `delete`, the first case stops
+existing — a `-` in `status`'s TARGETS column means not wired up (SGNT-39).
+`signet delete --secret p/NAME` is a dry run: it prints the version count, the
+last value hash, and every blocker, and exits non-zero if there are any. `--yes`
+deletes the versions and the row, and writes one `secret_delete` ledger entry
+(`ref=p/NAME id=… versions=N last_vhash=… provenance=…`, never a value) in the same
+transaction. It is irreversible: the recovery for a mistaken delete is the
+credential's issuer, not signet.
+
+It is refused, naming each blocker and its fix, while the secret has a GitHub
+target, is in any file target's key set or pending-removal (`retired`) list, is in
+a rendered target's key set or in what its last push delivered, is read by a
+derived secret, or is `signet/SIGNET_PAT`. The checks read targets and the
+derivation graph, never a project name (a project can share a name with a dead
+one while a secret in it keeps a live target), and they run again inside the
+deleting transaction, so a `derive` or `target add` that lands after the dry run
+is caught. There is no `--project` form and no API route. `delete` is not on the
+agent allowlist: each run is a human's decision.
+
+Once a secret is gone, `signet audit --secret p/NAME` shows its `secret.delete`
+entries (every one, if the name was deleted, recreated and deleted again) and the
+ledger of each deleted id, instead of an error. The mirror relays the new
+`secret_delete` kind as an opaque string, and a deleted secret simply stops
+appearing in it.
 
 **Being in the vault and being rendered are different states.** `set` stores a
 value; only `import` or `target add-key` records that a file *wants* it. `set`
@@ -961,7 +989,7 @@ fall back to the free text rather than inferring a value from it.
 
 | Field | |
 |---|---|
-| `event_kind` | `vault_init` · `secret_write` · `secret_reveal` · `rotation` · `sync_push` · `drift_reconcile` · `render` · `target_config` · `policy_change` · `watcher_event` · `healer_action` · `webhook_delivery` · `rule_fire` |
+| `event_kind` | `vault_init` · `secret_write` · `secret_reveal` · `rotation` · `sync_push` · `drift_reconcile` · `render` · `target_config` · `policy_change` · `watcher_event` · `healer_action` · `webhook_delivery` · `rule_fire` · `secret_delete` |
 | `actor_role` | `human` · `rule_engine` · `dispatcher` · `daemon` · `healer` |
 | `status` | `{outcome, http_status?, latency_ms?, retried_from?, retried_to?}` |
 | `hash_version` | which hashing scheme produced `hash` (see below) |
