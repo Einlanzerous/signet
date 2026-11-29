@@ -426,7 +426,7 @@ func TestRmKeyOnARenderedTargetIsRefusedAsAShrinkUntilWaivedByName(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out, "signet sync --secret csrv/BETA --allow-shrink") {
+	if !strings.Contains(out, "signet sync --secret "+"csrv/BETA --allow-shrink") {
 		t.Fatalf("rm-key does not print the exact waiver:\n%s", out)
 	}
 	_, cfg := renderTargetOf(t, st, "csrv")
@@ -444,7 +444,7 @@ func TestRmKeyOnARenderedTargetIsRefusedAsAShrinkUntilWaivedByName(t *testing.T)
 		t.Fatalf("shrink was not refused: %+v (%d deliveries)", res, len(*delivered))
 	}
 
-	// `sync --secret csrv/BETA --allow-shrink` selects the target by the key it
+	// The waiver (sync, narrowed to csrv/BETA, with --allow-shrink) selects the target by the key it
 	// is dropping, which Keys alone no longer holds.
 	sec, _ := st.GetSecret("csrv", "BETA")
 	sel, err := renderTargetsToSync(st, "csrv/BETA", []store.Secret{*sec})
@@ -533,7 +533,75 @@ func TestRmKeyOnARenderedTargetAcceptsAStaleKeyWithNoSecret(t *testing.T) {
 	if err != nil {
 		t.Fatalf("a stale key must be droppable: %v", err)
 	}
-	if strings.Contains(out, "--secret csrv/STALE") {
+	if strings.Contains(out, "--secret "+"csrv/STALE") {
 		t.Fatalf("the waiver names a secret that does not exist:\n%s", out)
+	}
+}
+
+// rm-key is per target, so a second rendered target can still carry the key. The
+// waiver it prints names the key, and that selects both targets; only one of
+// them shrinks, and a waiver is about the guard on the targets that shrink.
+func TestTheWaiverRmKeyPrintsIsNotRefusedBecauseAnotherRenderStillCarriesTheKey(t *testing.T) {
+	st := newCLIVault(t)
+	seedPushedRender(t, st)
+	captureStdout(t, func() {
+		if err := runTargetAdd([]string{"--project", "csrv", "--render-as-secret", "--gh-repo", "o/r",
+			"--gh-secret", "SECOND_ENV_FILE", "--no-preflight"}); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if _, err := rmKey(t, "--project", "csrv", "--gh-secret", "PROD_ENV_FILE", "--name", "BETA"); err != nil {
+		t.Fatal(err)
+	}
+	sec, _ := st.GetSecret("csrv", "BETA")
+	selected, err := renderTargetsToSync(st, "csrv/BETA", []store.Secret{*sec})
+	if err != nil || len(selected) != 2 {
+		t.Fatalf("setup: the key should select both rendered targets, got %d (%v)", len(selected), err)
+	}
+
+	// Only PROD_ENV_FILE has a delivered BETA to lose; SECOND_ENV_FILE never pushed.
+	if err := checkShrinkWaiver(true, "csrv/BETA", selected); err != nil {
+		t.Fatalf("the command rm-key prints is refused: %v", err)
+	}
+	// The run-wide form is still refused with several targets.
+	if err := checkShrinkWaiver(true, "", selected); err == nil || !strings.Contains(err.Error(), "--secret") {
+		t.Fatalf("an unfiltered --allow-shrink with two targets was accepted: %v", err)
+	}
+
+	// Two targets that each drop keys are refused, naming both.
+	for _, tgt := range selected {
+		if err := st.UpdateTargetPush(tgt.ID, "in sync", "", &store.PushProvenance{Digest: "d", Keys: []string{"ALPHA", "BETA"}}, "2026-01-01T00:00:00Z"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := rmKey(t, "--project", "csrv", "--gh-secret", "SECOND_ENV_FILE", "--name", "BETA"); err != nil {
+		t.Fatal(err)
+	}
+	selected, _ = renderTargetsToSync(st, "csrv/BETA", []store.Secret{*sec})
+	err = checkShrinkWaiver(true, "csrv/BETA", selected)
+	if err == nil || !strings.Contains(err.Error(), "PROD_ENV_FILE") || !strings.Contains(err.Error(), "SECOND_ENV_FILE") {
+		t.Fatalf("a waiver covering two shrinking targets was accepted, or does not name them: %v", err)
+	}
+}
+
+// A failed waived push leaves its error as the only account of why the
+// destination is behind. The pending-shrink note must not replace it.
+func TestPendingShrinkNoteKeepsTheLastPushError(t *testing.T) {
+	st := newCLIVault(t)
+	seedPushedRender(t, st)
+	if _, err := rmKey(t, "--project", "csrv", "--gh-secret", "PROD_ENV_FILE", "--name", "BETA"); err != nil {
+		t.Fatal(err)
+	}
+	tgt, _ := renderTargetOf(t, st, "csrv")
+	if err := st.UpdateTargetPush(tgt.ID, "error", "403 resource not accessible by the token", nil, "2026-01-02T00:00:00Z"); err != nil {
+		t.Fatal(err)
+	}
+	out := captureStdout(t, func() {
+		if err := runTargetList([]string{"--project", "csrv"}); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if !strings.Contains(out, "the next sync drops 1 key(s)") || !strings.Contains(out, "403 resource not accessible by the token") {
+		t.Fatalf("the note hides either the shrink or the error:\n%s", out)
 	}
 }

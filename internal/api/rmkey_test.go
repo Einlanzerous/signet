@@ -130,3 +130,30 @@ func TestMirrorShowsARetiredFileKeyAwaitingRemoval(t *testing.T) {
 		t.Fatalf("state = %q", view.Targets[0].State)
 	}
 }
+
+// The CLI's rotate fans out by key set only (renderCoverage); the mirror's rotate
+// must agree. A rotation delivers a new value, and a target that no longer holds
+// the key has nowhere to put it.
+func TestRotateCommandLeavesARenderTargetThatDroppedTheKeyAlone(t *testing.T) {
+	srv, st, key, _ := testServer(t)
+	_, delivered := seedDroppedRenderKey(t, srv, st, key)
+
+	rec := postCmd(t, srv.Handler(), "/v1/commands/rotate", `{"project":"csrv","name":"TOKEN"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("rotate: %d — %s", rec.Code, rec.Body)
+	}
+	var body struct {
+		FanOut []syncpkg.PushResult `json:"fan_out"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range body.FanOut {
+		if r.Secret == "PROD_ENV_FILE" {
+			t.Fatalf("rotate pushed (and was refused by) a target that dropped the key: %+v", r)
+		}
+	}
+	if len(*delivered) != 1 {
+		t.Fatalf("deliveries = %d", len(*delivered))
+	}
+}
