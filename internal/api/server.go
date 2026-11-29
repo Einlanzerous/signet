@@ -624,7 +624,7 @@ func (s *Server) renderTargetsFor(sec *store.Secret, includeDropped bool) ([]sto
 	}
 	// A rotation delivers a NEW value, and a target whose key set no longer holds
 	// the secret has nowhere to put it: pushing it could only be refused as a
-	// shrink. `signet rotate` selects the same way (renderCoverage), so the two
+	// shrink. `signet rotate` applies the same Manages test (renderCoverage), so the two
 	// rotation paths agree. Only a sync, whose job is to settle what the
 	// destination holds, selects by what the last push delivered.
 	var out []store.Target

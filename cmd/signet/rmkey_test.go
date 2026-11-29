@@ -605,3 +605,23 @@ func TestPendingShrinkNoteKeepsTheLastPushError(t *testing.T) {
 		t.Fatalf("the note hides either the shrink or the error:\n%s", out)
 	}
 }
+
+func TestPendingShrinkNoteKeepsARefusalThatIsNotTheShrink(t *testing.T) {
+	st := newCLIVault(t)
+	seedPushedRender(t, st)
+	if _, err := rmKey(t, "--project", "csrv", "--gh-secret", "PROD_ENV_FILE", "--name", "BETA"); err != nil {
+		t.Fatal(err)
+	}
+	tgt, _ := renderTargetOf(t, st, "csrv")
+	if err := st.UpdateTargetPush(tgt.ID, store.TargetRefused, "the csrv render has no value for ALPHA", nil, "2026-01-02T00:00:00Z"); err != nil {
+		t.Fatal(err)
+	}
+	out := captureStdout(t, func() {
+		if err := runTargetList([]string{"--project", "csrv"}); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if !strings.Contains(out, "no value for ALPHA") {
+		t.Fatalf("a non-shrink refusal was dropped:\n%s", out)
+	}
+}
